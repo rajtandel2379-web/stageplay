@@ -15,6 +15,7 @@ Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Win
 - **Download audio** saves an audio file and **Download video** saves an MP4 when a compatible format is available. Choose a folder when prompted. Download only material you own or have permission to download. Completed files are added to the library.
 - Streams require an internet connection and may expire. Select the result again to refresh the stream. Waveforms and estimated meters are available for downloaded files.
 - Create playlists with **+**. Right-click queue entries to organize, rename, remove, or permanently delete files. Disk deletion requires confirmation.
+- Use **Search queue** to filter the current audio or video queue by name. Clear the field to show all entries in the current playlist.
 - YouTube streams stay in the queue with a red **YT STREAM · NOT DOWNLOADED** label. Right-click a stream and choose **Download to library** to save it later.
 - Use **Float** to move and resize the queue in its own window, **Dock** to return it, or the queue toggle to collapse it. Text fields support standard Windows copy, paste and select-all shortcuts.
 - The **Mini player** stays available while browsing. It controls live and preview playback independently and displays video previews. Close its window to hide it and reopen it with **Mini**.

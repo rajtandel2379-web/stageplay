@@ -61,10 +61,13 @@ jobs:
         run: |
           .\release.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+          foreach ($file in @('catalog/yt-dlp.exe', 'catalog/deno.exe', 'ffmpeg/ffmpeg.exe')) {
+            if (!(Test-Path (Join-Path 'dist/StagePlay-release' $file))) { throw "Missing packaged component: $file" }
+          }
           $p = Start-Process .\dist\StagePlay-release\stageplay.exe -ArgumentList '--self-test' -Wait -PassThru
           $result = Get-Content stageplay-self-test.txt -Raw
           Write-Host $result
-          if ($result -match 'FAIL:' -or $result -notmatch 'PASS: FFmpeg fast waveform') { throw 'Playback self-test failed.' }
+          if ($result -match 'FAIL:' -or $result -notmatch 'PASS: FFmpeg fast waveform' -or $result -notmatch 'PASS: YouTube components') { throw 'Runtime self-test failed.' }
       - name: Publish GitHub release
         shell: pwsh
         env:

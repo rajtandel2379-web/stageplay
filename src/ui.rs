@@ -521,6 +521,7 @@ struct State {
     preview_name: String,
     playback_request: u64,
     queue_collapsed: bool,
+    queue_query: String,
 }
 fn monitor_list() -> Vec<RECT> {
     unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
@@ -604,6 +605,20 @@ impl State {
         self.add("BUTTON", "Mini", BS_PUSHBUTTON, desktop::MINI_SHOW);
         self.add("BUTTON", "Queue", BS_PUSHBUTTON, desktop::QUEUE_TOGGLE);
         self.add("BUTTON", "Float", BS_PUSHBUTTON, desktop::QUEUE_DOCK);
+        self.add(
+            "EDIT",
+            "",
+            WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+            desktop::QUEUE_SEARCH,
+        );
+        unsafe {
+            SendMessageW(
+                self.ctl(desktop::QUEUE_SEARCH),
+                0x1501,
+                1,
+                wide("Search queue…").as_ptr() as LPARAM,
+            );
+        }
         self.add("StagePlaySplitter", "", 0, desktop::SPLITTER);
         self.add("BUTTON", "Folder", BS_PUSHBUTTON, extra::FOLDER);
         self.add(
@@ -1032,7 +1047,8 @@ impl State {
                 self.place(desktop::QUEUE_DOCK, left - 58, 100, 60, 27);
                 self.place(extra::PLAYLIST, 18, 132, left - 48, 160);
                 self.place(extra::NEW_PLAYLIST, left - 24, 132, 36, 28);
-                self.place(203, 18, 168, left - 12, h - 243);
+                self.place(desktop::QUEUE_SEARCH, 18, 168, left - 12, 28);
+                self.place(203, 18, 204, left - 12, h - 279);
                 self.place(ID_CLEAR, 18, h - 66, 90, 28);
                 self.place(desktop::SPLITTER, left + 12, 102, 6, h - 150);
             }
@@ -1597,6 +1613,21 @@ impl State {
             return;
         }
         match id {
+            desktop::QUEUE_SEARCH if notify == 0x0300 => {
+                self.queue_query = get_text(self.ctl(desktop::QUEUE_SEARCH))
+                    .trim()
+                    .to_lowercase();
+                if self
+                    .selected
+                    .is_some_and(|i| self.entries.get(i).is_some_and(|e| !self.visible(e)))
+                {
+                    self.selected = None;
+                    self.cancel_wave();
+                    text(self.ctl(205), "Select a file to prepare it.");
+                }
+                self.refresh_list();
+                return;
+            }
             desktop::QUEUE_DOCK => {
                 self.dock_queue();
                 return;
@@ -1682,6 +1713,7 @@ impl State {
                     self.cancel_wave();
                     self.entries.remove(i);
                     self.refresh_list();
+                    self.save_library();
                     text(self.ctl(205), "Select a file to prepare it.");
                 }
             }
@@ -2591,6 +2623,7 @@ pub fn run() -> Result<(), String> {
             queue_width,
             queue_undocked: false,
             queue_collapsed: false,
+            queue_query: String::new(),
             last_live: None,
             last_preview: None,
             preview_name: String::new(),
@@ -2685,6 +2718,10 @@ mod tests {
 pub fn self_test() -> String {
     unsafe {
         let mut lines = Vec::new();
+        lines.push(match crate::catalog::check_runtime(&catalog_ui::base()) {
+            Ok(()) => "PASS: YouTube components".into(),
+            Err(e) => format!("FAIL: YouTube components: {e}"),
+        });
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => return e.to_string(),

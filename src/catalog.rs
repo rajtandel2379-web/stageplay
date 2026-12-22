@@ -17,7 +17,10 @@ fn command(base: &Path) -> Result<Command, String> {
     let exe = dir.join("yt-dlp.exe");
     let deno = dir.join("deno.exe");
     if !exe.is_file() || !deno.is_file() {
-        return Err("YouTube components are missing. Reinstall StagePlay.".into());
+        return Err(format!(
+            "YouTube components are missing in {}. Install StagePlay using the Setup installer or extract the full portable ZIP.",
+            dir.display()
+        ));
     }
     let mut cmd = Command::new(exe);
     cmd.creation_flags(0x08000000)
@@ -36,6 +39,21 @@ fn command(base: &Path) -> Result<Command, String> {
         ])
         .arg(format!("deno:{}", deno.display()));
     Ok(cmd)
+}
+
+pub fn check_runtime(base: &Path) -> Result<(), String> {
+    command(base)?;
+    for name in ["yt-dlp.exe", "deno.exe"] {
+        let output = Command::new(base.join("catalog").join(name))
+            .creation_flags(0x08000000)
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("Could not run {name}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("{name} could not start."));
+        }
+    }
+    Ok(())
 }
 
 fn run(cmd: &mut Command) -> Result<String, String> {
@@ -162,7 +180,11 @@ pub fn download(base: &Path, id: &str, video: bool, dir: &Path) -> Result<PathBu
         "--no-simulate",
         "--ffmpeg-location",
     ])
-    .arg(base.join("ffmpeg/ffmpeg.exe"))
+    .arg(if base.join("ffmpeg/ffmpeg.exe").is_file() {
+        base.join("ffmpeg/ffmpeg.exe")
+    } else {
+        base.join("ffmpeg/package/ffmpeg.exe")
+    })
     .args([
         "-f",
         if video {

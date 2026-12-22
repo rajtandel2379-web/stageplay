@@ -37,11 +37,20 @@ pub(super) enum Event {
     ),
 }
 
-fn base() -> PathBuf {
-    std::env::current_exe()
+pub(super) fn base() -> PathBuf {
+    let base = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    [
+        base.clone(),
+        base.join(".."),
+        base.join("../../vendor"),
+        base.join("../../../vendor"),
+    ]
+    .into_iter()
+    .find(|p| p.join("catalog/yt-dlp.exe").is_file() && p.join("catalog/deno.exe").is_file())
+    .unwrap_or(base)
 }
 
 fn send(hwnd: usize, event: Event) {
@@ -344,6 +353,10 @@ impl State {
             });
             self.entries.len() - 1
         });
+        if !self.visible(&self.entries[index]) {
+            text(self.ctl(desktop::QUEUE_SEARCH), "");
+            self.queue_query.clear();
+        }
         self.save_library();
         self.show_settings(false);
         self.refresh_list();

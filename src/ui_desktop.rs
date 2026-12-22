@@ -5,6 +5,7 @@ pub(super) const MINI_SHOW: i32 = 264;
 pub(super) const QUEUE_TOGGLE: i32 = 265;
 pub(super) const QUEUE_DOCK: i32 = 266;
 pub(super) const SPLITTER: i32 = 267;
+pub(super) const QUEUE_SEARCH: i32 = 268;
 pub(super) const WM_SPLIT: u32 = WM_APP + 8;
 pub(super) const WM_QUEUE_SIZE: u32 = WM_APP + 9;
 const LIVE_TOGGLE: i32 = 260;
@@ -14,13 +15,14 @@ const PREVIEW_STOP: i32 = 263;
 const MINI_LIVE: i32 = 270;
 const MINI_PREVIEW: i32 = 271;
 const MINI_VIDEO: i32 = 272;
-pub(super) const QUEUE_IDS: [i32; 6] = [
+pub(super) const QUEUE_IDS: [i32; 7] = [
     202,
     extra::PLAYLIST,
     extra::NEW_PLAYLIST,
     203,
     ID_CLEAR,
     QUEUE_DOCK,
+    QUEUE_SEARCH,
 ];
 
 pub(super) unsafe fn register_desktop() -> Result<(), String> {
@@ -350,7 +352,8 @@ impl State {
             self.place(QUEUE_DOCK, r.right - 72, 8, 60, 28);
             self.place(extra::PLAYLIST, 12, 42, r.right - 60, 160);
             self.place(extra::NEW_PLAYLIST, r.right - 42, 42, 30, 28);
-            self.place(203, 12, 78, r.right - 24, r.bottom - 126);
+            self.place(QUEUE_SEARCH, 12, 78, r.right - 24, 28);
+            self.place(203, 12, 114, r.right - 24, r.bottom - 162);
             self.place(ID_CLEAR, 12, r.bottom - 38, 90, 28);
             RedrawWindow(
                 self.queue_window,

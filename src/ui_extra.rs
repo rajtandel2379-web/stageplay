@@ -616,6 +616,7 @@ impl State {
     pub fn visible(&self, e: &Entry) -> bool {
         e.video == self.mode_video
             && (self.current_playlist == ALL || e.playlists.contains(&self.current_playlist))
+            && (self.queue_query.is_empty() || e.name.to_lowercase().contains(&self.queue_query))
     }
     pub fn context_menu(&mut self, point: LPARAM) {
         unsafe {
