@@ -33,7 +33,7 @@ jobs:
               $manifest = $manifest -replace '(?m)^version = "[^"]+"', "version = `"$v`""
               Set-Content Cargo.toml $manifest -NoNewline
               $lock = Get-Content Cargo.lock -Raw
-              $lock = $lock -replace '(?m)(name = "stageplay"\s+version = ")[^"]+', ('$1' + $v)
+              $lock = $lock -replace '(?m)(name = "stageplay"\s+version = ")[^"]+', ('${1}' + $v)
               Set-Content Cargo.lock $lock -NoNewline
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
