@@ -11,6 +11,9 @@ Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Win
 ## Use
 
 - Switch between Audio and Video, add files or import folders recursively.
+- Open **YouTube**, search by title or paste a YouTube watch or short link. Select a result and choose **Use as audio** or **Use as video** to prepare a temporary stream in the player.
+- **Download audio** saves an audio file and **Download video** saves an MP4 when a compatible format is available. Choose a folder when prompted. Download only material you own or have permission to download. Completed files are added to the library.
+- Streams require an internet connection and may expire. Select the result again to refresh the stream. Waveforms and estimated meters are available for downloaded files.
 - Create playlists with **+**. Right-click queue entries to organize, rename, remove, or permanently delete files. Disk deletion requires confirmation.
 - Click a waveform or enter a timestamp to cue playback. Drag the live progress bar and release to seek during audio or video playback. Preview and live use independent players and can use separate audio devices.
 - **Play direct** starts immediately. **Fade in** starts the selected file using the configured fade-in time. **Stop direct** stops immediately, and **Fade out** uses the configured fade-out time. **Crossfade** transitions to the selected audio track using the longer of the two fade times. Video crossfades are unavailable.
@@ -31,7 +34,7 @@ Requirements are Windows x64, Rust stable with the MSVC build tools, PowerShell,
 .\release.ps1
 ```
 
-The build downloads pinned VLC and FFmpeg packages and checks their SHA-256 hashes when preparing the runtime. The release script creates the installer, portable ZIP and executable in `artifacts`. The app uses the Windows `curl.exe` for GitHub update checks and downloads.
+The build downloads pinned VLC, FFmpeg, yt-dlp and Deno packages and checks their SHA-256 hashes when preparing the runtime. The catalog components run only for search, streaming preparation and downloads. The release script creates the installer, portable ZIP and executable in `artifacts`. The app uses the Windows `curl.exe` for GitHub update checks and downloads.
 
 ## Publishing
 

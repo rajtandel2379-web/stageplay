@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+#[path = "ui_catalog.rs"]
+mod catalog_ui;
 #[path = "ui_extra.rs"]
 mod extra;
 use extra::{set_theme, theme};
@@ -430,6 +432,7 @@ struct Entry {
     video: bool,
     name: String,
     playlists: Vec<String>,
+    stream_url: Option<String>,
 }
 struct State {
     hwnd: HWND,
@@ -482,6 +485,9 @@ struct State {
     fade_stop_gain: i32,
     last_seek_pixel: i32,
     preview_gain: Option<i32>,
+    catalog_open: bool,
+    catalog_busy: bool,
+    catalog_results: Vec<crate::catalog::Item>,
 }
 fn monitor_list() -> Vec<RECT> {
     unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
@@ -508,7 +514,7 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: i32, fon
         0,
         wide(class).as_ptr(),
         wide(label).as_ptr(),
-        WS_CHILD | WS_VISIBLE | style,
+        WS_CHILD | WS_CLIPSIBLINGS | style,
         0,
         0,
         10,
@@ -539,7 +545,15 @@ impl State {
     }
     fn place(&self, id: i32, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
-            MoveWindow(self.ctl(id), x, y, w.max(1), h.max(1), 1);
+            SetWindowPos(
+                self.ctl(id),
+                null_mut(),
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
         }
     }
     fn init_controls(&mut self) {
@@ -646,6 +660,7 @@ impl State {
             self.add(class, label, style, id);
             self.settings_controls.push(self.ctl(id));
         }
+        self.init_catalog();
         self.fill_settings();
         self.fill_playlists();
         self.show_settings(false);
@@ -754,11 +769,7 @@ impl State {
     }
     fn show_settings(&mut self, show: bool) {
         self.settings_open = show;
-        unsafe {
-            for h in &self.settings_controls {
-                ShowWindow(*h, if show { SW_SHOW } else { SW_HIDE });
-            }
-        }
+        self.catalog_open = false;
         self.layout();
         unsafe {
             InvalidateRect(self.ctl(ID_SETTINGS), null(), 1);
@@ -771,7 +782,20 @@ impl State {
             GetClientRect(self.hwnd, &mut r);
             let (w, h) = (r.right, r.bottom);
             let show = |id: i32, yes: bool| {
-                ShowWindow(self.ctl(id), if yes { SW_SHOW } else { SW_HIDE });
+                SetWindowPos(
+                    self.ctl(id),
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOREDRAW
+                        | if yes { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
+                );
             };
             self.place(extra::LOGO, 14, 7, 42, 42);
             self.place(201, 60, 2, 122, 29);
@@ -824,7 +848,7 @@ impl State {
                 231,
             ];
             for id in player_ids {
-                show(id, !self.settings_open);
+                show(id, !self.settings_open && !self.catalog_open);
             }
             for id in [
                 301,
@@ -859,6 +883,7 @@ impl State {
             ] {
                 show(id, self.settings_open);
             }
+            self.catalog_layout(w, h);
             if self.settings_open {
                 let lx = 26;
                 let rx = (w * 51 / 100).max(400);
@@ -903,6 +928,21 @@ impl State {
                 self.place(ID_APPLY, lx, 400, 108, 32);
                 self.place(ID_SAVE, lx + 116, 400, 100, 32);
                 self.place(ID_LOAD, lx + 224, 400, 100, 32);
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+                return;
+            }
+            if self.catalog_open {
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
                 return;
             }
             self.place(ID_AUDIO, 18, 61, 66, 30);
@@ -962,6 +1002,12 @@ impl State {
             }
             self.place(223, x + 184, bottom, right - 184, 20);
             self.place(222, x + 184, bottom + 22, right - 184, 90);
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
     }
     fn status(&self, s: &str) {
@@ -1017,12 +1063,13 @@ impl State {
         text(self.ctl(209), "00:00.000");
         if let Some(i) = idx {
             let p = self.entries[i].path.clone();
-            text(
-                self.ctl(205),
-                &p.file_name().unwrap_or_default().to_string_lossy(),
-            );
-            self.wave = Some(start_wave(self.v.clone(), p));
-            self.status("Preparing waveform");
+            text(self.ctl(205), &self.entries[i].name);
+            if self.entries[i].stream_url.is_none() {
+                self.wave = Some(start_wave(self.v.clone(), p));
+                self.status("Preparing waveform");
+            } else {
+                self.status("YouTube stream selected.");
+            }
         }
     }
     fn stop_preview(&mut self) {
@@ -1109,7 +1156,12 @@ impl State {
             return;
         }
         unsafe {
-            let p = match vlc::make_player(&self.v, self.inst, &path, Some(cue), video) {
+            let player = if let Some(url) = &self.entries[i].stream_url {
+                vlc::make_stream_player(&self.v, self.inst, url, video)
+            } else {
+                vlc::make_player(&self.v, self.inst, &path, Some(cue), video)
+            };
+            let p = match player {
                 Ok(p) => p,
                 Err(e) => {
                     self.status(&e);
@@ -1170,14 +1222,14 @@ impl State {
                 };
                 self.live = p;
                 self.live_wave = self.wave.clone();
-                self.pending_live = None;
+                self.pending_live = if self.entries[i].stream_url.is_some() && cue > 0 {
+                    Some(cue)
+                } else {
+                    None
+                };
                 self.live_video = video;
                 self.live_started = None;
-                self.live_name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
+                self.live_name = self.entries[i].name.clone();
             } else {
                 self.stop_preview();
                 self.set_device(p, &self.settings.preview_device);
@@ -1186,7 +1238,11 @@ impl State {
                 }
                 self.preview = p;
                 self.preview_wave = self.wave.clone();
-                self.pending_preview = None;
+                self.pending_preview = if self.entries[i].stream_url.is_some() && cue > 0 {
+                    Some(cue)
+                } else {
+                    None
+                };
                 (self.v.libvlc_audio_set_volume)(
                     p,
                     self.settings.preview_volume * self.settings.master / 100,
@@ -1424,6 +1480,9 @@ impl State {
         }
     }
     fn command(&mut self, id: i32, notify: u32) {
+        if self.catalog_command(id, notify) {
+            return;
+        }
         match id {
             ID_ADD => {
                 let paths = file_dialog(self.hwnd, false, true, "Media files");
@@ -1666,7 +1725,7 @@ impl State {
         }
     }
     fn shortcut(&mut self, key: u32) -> bool {
-        if self.settings_open {
+        if self.settings_open || self.catalog_open {
             return false;
         }
         match key {
@@ -1905,7 +1964,14 @@ unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         }
                     }
                 } else {
-                    let mut label = wide("Select a file to see its waveform.");
+                    let stream = s
+                        .selected
+                        .is_some_and(|i| s.entries[i].stream_url.is_some());
+                    let mut label = wide(if stream {
+                        "Download this stream to generate its waveform."
+                    } else {
+                        "Select a file to see its waveform."
+                    });
                     let mut boxrect = r;
                     SetBkMode(dc, TRANSPARENT as i32);
                     SetTextColor(dc, theme().muted);
@@ -1967,7 +2033,8 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_DRAWITEM => {
                 let d = &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
                 let active = d.CtlID == ID_LIVE as u32
-                    || (d.CtlID == 217 && !s.settings_open)
+                    || (d.CtlID == 239 && s.catalog_open)
+                    || (d.CtlID == 217 && !s.settings_open && !s.catalog_open)
                     || (d.CtlID == ID_SETTINGS as u32 && s.settings_open)
                     || (d.CtlID == ID_AUDIO as u32 && !s.mode_video)
                     || (d.CtlID == ID_VIDEO as u32 && s.mode_video);
@@ -2054,6 +2121,11 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             extra::WM_FILES => {
                 let files = Box::from_raw(lp as *mut Vec<PathBuf>);
                 s.add_paths(*files);
+                return 0;
+            }
+            catalog_ui::WM_CATALOG => {
+                let event = *Box::from_raw(lp as *mut catalog_ui::Event);
+                s.catalog_event(event);
                 return 0;
             }
             extra::WM_UPDATE => {
@@ -2344,6 +2416,9 @@ pub fn run() -> Result<(), String> {
             fade_stop_gain: 0,
             last_seek_pixel: -1,
             preview_gain: None,
+            catalog_open: false,
+            catalog_busy: false,
+            catalog_results: vec![],
             playlists: vec![extra::ALL.into()],
             current_playlist: extra::ALL.into(),
             library_path: cfg.join("library.txt"),
@@ -2362,6 +2437,9 @@ pub fn run() -> Result<(), String> {
         s.check_update(false);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN && msg.wParam == 13 && s.catalog_enter() {
+                continue;
+            }
             if msg.message == WM_KEYDOWN && GetForegroundWindow() == h {
                 if msg.lParam & (1 << 30) != 0 && s.settings.keys.contains(&(msg.wParam as u32)) {
                     continue;

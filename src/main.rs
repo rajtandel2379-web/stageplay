@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod catalog;
 mod test_media;
 mod ui;
 mod update;

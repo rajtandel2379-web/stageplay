@@ -1,5 +1,18 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+$catalog = Join-Path $PSScriptRoot 'vendor/catalog'
+[IO.Directory]::CreateDirectory($catalog) | Out-Null
+if (!(Test-Path (Join-Path $catalog 'yt-dlp.exe'))) {
+    $yt = Join-Path $catalog 'yt-dlp.exe'
+    Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe' -OutFile $yt
+    if ((Get-FileHash $yt -Algorithm SHA256).Hash -ne '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6') { throw 'YouTube component checksum mismatch.' }
+}
+if (!(Test-Path (Join-Path $catalog 'deno.exe'))) {
+    $archive = Join-Path $catalog 'deno.zip'
+    Invoke-WebRequest 'https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip' -OutFile $archive
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d') { throw 'Runtime package checksum mismatch.' }
+    Expand-Archive $archive $catalog -Force
+}
 $ffmpeg = Join-Path $PSScriptRoot 'vendor/ffmpeg/package/ffmpeg.exe'
 if (!(Test-Path $ffmpeg)) {
     $archive = Join-Path $PSScriptRoot 'ffmpeg.tgz'
@@ -49,6 +62,9 @@ $icon = Get-ChildItem 'target/x86_64-pc-windows-msvc/release/build' -Recurse -Fi
 if (!$icon) { throw 'Application icon missing.' }
 Copy-Item $icon.FullName (Join-Path $dist 'stageplay.ico') -Force
 $ffDist = Join-Path $dist 'ffmpeg'
+[IO.Directory]::CreateDirectory((Join-Path $dist 'catalog')) | Out-Null
+Copy-Item (Join-Path $catalog 'yt-dlp.exe'),(Join-Path $catalog 'deno.exe') (Join-Path $dist 'catalog') -Force
+Copy-Item 'licenses/yt-dlp-LICENSE.txt','licenses/deno-LICENSE.md' (Join-Path $dist 'catalog') -Force
 [IO.Directory]::CreateDirectory($ffDist) | Out-Null
 Copy-Item $ffmpeg $ffDist -Force
 & $ffmpeg -L 2>&1 | Out-File (Join-Path $ffDist 'LICENSE-NOTICE.txt') -Encoding utf8

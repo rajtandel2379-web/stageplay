@@ -445,6 +445,9 @@ impl State {
             out.push_str(&format!("P|{}\n", hex(p)));
         }
         for e in &self.entries {
+            if e.stream_url.is_some() {
+                continue;
+            }
             out.push_str(&format!(
                 "F|{}|{}|{}|{}\n",
                 hex(&e.path.to_string_lossy()),
@@ -482,6 +485,7 @@ impl State {
                             name,
                             video: *v == "1",
                             playlists: lists.split(',').filter_map(unhex).collect(),
+                            stream_url: None,
                         });
                     }
                 }
@@ -528,6 +532,7 @@ impl State {
                     name,
                     video,
                     playlists,
+                    stream_url: None,
                 });
                 count += 1;
             }
@@ -683,6 +688,10 @@ impl State {
     }
     fn rename_file(&mut self) {
         let Some(i) = self.selected else { return };
+        if self.entries[i].stream_url.is_some() {
+            self.status("YouTube streams cannot be renamed. Download the file first.");
+            return;
+        }
         if self.file_in_use(i) {
             self.status("Stop live playback before renaming this file.");
             return;
@@ -724,6 +733,10 @@ impl State {
     }
     fn remove_file(&mut self, disk: bool) {
         let Some(i) = self.selected else { return };
+        if disk && self.entries[i].stream_url.is_some() {
+            self.status("This stream has no local file to delete.");
+            return;
+        }
         if disk {
             if self.file_in_use(i) {
                 self.status("Stop live playback before deleting this file.");

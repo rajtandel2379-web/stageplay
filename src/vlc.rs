@@ -37,6 +37,7 @@ api! {
 libvlc_new(c_int,*const *const c_char) -> *mut c_void;
 libvlc_release(*mut c_void) -> ();
 libvlc_media_new_path(*mut c_void,*const c_char) -> *mut c_void;
+libvlc_media_new_location(*mut c_void,*const c_char) -> *mut c_void;
 libvlc_media_add_option(*mut c_void,*const c_char) -> ();
 libvlc_media_release(*mut c_void) -> ();
 libvlc_media_player_new(*mut c_void) -> *mut c_void;
@@ -92,6 +93,29 @@ pub unsafe fn make_player(
         if let Ok(option) = CString::new(format!(":start-time={:.3}", ms.max(0) as f64 / 1000.0)) {
             (v.libvlc_media_add_option)(media, option.as_ptr());
         }
+    }
+    let player = (v.libvlc_media_player_new)(instance);
+    if player.is_null() {
+        (v.libvlc_media_release)(media);
+        return Err("Unable to create player".into());
+    }
+    (v.libvlc_media_player_set_media)(player, media);
+    (v.libvlc_media_release)(media);
+    Ok(player)
+}
+pub unsafe fn make_stream_player(
+    v: &Vlc,
+    instance: *mut c_void,
+    url: &str,
+    video: bool,
+) -> Result<*mut c_void, String> {
+    let url = CString::new(url).map_err(|_| "Invalid stream address")?;
+    let media = (v.libvlc_media_new_location)(instance, url.as_ptr());
+    if media.is_null() {
+        return Err("Unable to open stream".into());
+    }
+    if !video {
+        (v.libvlc_media_add_option)(media, b":no-video\0".as_ptr() as _);
     }
     let player = (v.libvlc_media_player_new)(instance);
     if player.is_null() {
