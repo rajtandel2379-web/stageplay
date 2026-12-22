@@ -1,0 +1,40 @@
+# StagePlay by Raj Tandel
+
+A native Windows audio and video performance player built in Rust.
+
+[GitHub repository](https://github.com/rajtandel2379-web/stageplay) · [Download releases](https://github.com/rajtandel2379-web/stageplay/releases/latest)
+
+## Download
+
+Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Windows installer. It lets you choose the installation folder, desktop and Start menu shortcuts, and startup update checks. The portable ZIP includes the application and its runtime. The standalone EXE requires the runtime folders from that ZIP.
+
+## Use
+
+- Switch between Audio and Video, add files or import folders recursively.
+- Create playlists with **+**. Right-click queue entries to organize, rename, remove, or permanently delete files. Disk deletion requires confirmation.
+- Click a waveform or enter a timestamp to cue playback. Preview and live use independent players and can use separate audio devices.
+- Drag knobs vertically or use the mouse wheel. The settings tab provides themes, fade times, volume, device routing, display selection, presets, and optional numeric controls.
+- Left and right seek five seconds. Up and down adjust master volume by 5%. Space starts live, C previews, S stops live and X stops all by default.
+- The meters show estimated peak dBFS from the decoded waveform and applied gain in dB. Master shows the higher estimated peak of the two outputs. These values do not measure the physical audio endpoint.
+- **About** shows the installed version. **GitHub** opens the repository. **Check updates** checks the latest published release. When a newer installer exists, select **Install update** to download and launch it. The installer can also check at Windows startup and prompts before installing.
+
+Waveforms are scanned with FFmpeg in the background and cached under Local AppData. VLC is the fallback decoder. Test physical audio routing, latency and display placement before a performance.
+
+## Build
+
+Requirements are Windows x64, Rust stable with the MSVC build tools, PowerShell, and Inno Setup 6 for installers.
+
+```powershell
+.\build.ps1
+.\release.ps1
+```
+
+The build downloads pinned VLC and FFmpeg packages and checks their SHA-256 hashes when preparing the runtime. The release script creates the installer, portable ZIP and executable in `artifacts`. The app uses the Windows `curl.exe` for GitHub update checks and downloads.
+
+## Publishing
+
+Push changes to `main`. The release workflow assigns the next patch version when the current version has already been published, commits the version change, builds and tests the Windows package, then publishes the GitHub release. It needs Actions enabled and permission to write repository contents. A manual version increase in Cargo.toml and Cargo.lock is also supported.
+
+## License
+
+StagePlay source is MIT licensed. Bundled components have their own licenses. See LICENSE and THIRD_PARTY.md.

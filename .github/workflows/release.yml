@@ -1,0 +1,76 @@
+name: Release StagePlay
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stageplay-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assign release version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $latest = gh release view --json tagName --jq .tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and $latest -match '^v(\d+\.\d+\.\d+)$') {
+            $published = [version]$Matches[1]
+            if ([version]$v -le $published) {
+              $v = "$($published.Major).$($published.Minor).$($published.Build + 1)"
+              $manifest = Get-Content Cargo.toml -Raw
+              $manifest = $manifest -replace '(?m)^version = "[^"]+"', "version = `"$v`""
+              Set-Content Cargo.toml $manifest -NoNewline
+              $lock = Get-Content Cargo.lock -Raw
+              $lock = $lock -replace '(?m)(name = "stageplay"\s+version = ")[^"]+', ('$1' + $v)
+              Set-Content Cargo.lock $lock -NoNewline
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add Cargo.toml Cargo.lock
+              git commit -m "Release StagePlay $v [skip ci]"
+              if ($LASTEXITCODE -ne 0) { throw 'Version commit failed.' }
+              git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) { throw 'Version push failed. Retry after the latest main commit.' }
+            }
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "sha=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          exit 0
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'stageplay-inno'
+          $setup = Join-Path $env:RUNNER_TEMP 'stageplay-inno-setup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+          $p = Start-Process $setup -ArgumentList @('/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',('/DIR="' + $dir + '"')) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Inno Setup installation failed.' }
+          "STAGEPLAY_ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Build and test
+        shell: pwsh
+        run: |
+          .\release.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+          $p = Start-Process .\dist\StagePlay-release\stageplay.exe -ArgumentList '--self-test' -Wait -PassThru
+          $result = Get-Content stageplay-self-test.txt -Raw
+          Write-Host $result
+          if ($result -match 'FAIL:' -or $result -notmatch 'PASS: FFmpeg fast waveform') { throw 'Playback self-test failed.' }
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          gh release create "v$env:VERSION" artifacts/StagePlay-by-Raj-Tandel-Setup.exe artifacts/StagePlay-by-Raj-Tandel-Portable.zip artifacts/StagePlay-by-Raj-Tandel.exe --target $env:SHA --title "StagePlay by Raj Tandel $env:VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }

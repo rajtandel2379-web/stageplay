@@ -1,0 +1,11 @@
+/target/
+/vendor/
+/dist/
+*.nupkg
+/vlc-versions.json
+/stageplay-self-test.txt
+/ffmpeg.tgz
+
+/artifacts/
+/inno-setup.exe
+/cargo-trace.txt
