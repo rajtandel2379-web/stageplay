@@ -15,6 +15,10 @@ Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Win
 - **Download audio** saves an audio file and **Download video** saves an MP4 when a compatible format is available. Choose a folder when prompted. Download only material you own or have permission to download. Completed files are added to the library.
 - Streams require an internet connection and may expire. Select the result again to refresh the stream. Waveforms and estimated meters are available for downloaded files.
 - Create playlists with **+**. Right-click queue entries to organize, rename, remove, or permanently delete files. Disk deletion requires confirmation.
+- YouTube streams stay in the queue with a red **YT STREAM · NOT DOWNLOADED** label. Right-click a stream and choose **Download to library** to save it later.
+- Use **Float** to move and resize the queue in its own window, **Dock** to return it, or the queue toggle to collapse it. Text fields support standard Windows copy, paste and select-all shortcuts.
+- The **Mini player** stays available while browsing. It controls live and preview playback independently and displays video previews. Close its window to hide it and reopen it with **Mini**.
+- In-app notices appear near the top of the player for six seconds and can be dismissed with ×. Windows notifications announce available and installed updates when Windows permits notifications.
 - Click a waveform or enter a timestamp to cue playback. Drag the live progress bar and release to seek during audio or video playback. Preview and live use independent players and can use separate audio devices.
 - **Play direct** starts immediately. **Fade in** starts the selected file using the configured fade-in time. **Stop direct** stops immediately, and **Fade out** uses the configured fade-out time. **Crossfade** transitions to the selected audio track using the longer of the two fade times. Video crossfades are unavailable.
 - Master, live and preview volume have independent knobs. Master scales both outputs. Drag a knob vertically or use the mouse wheel.
@@ -24,6 +28,8 @@ Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Win
 - **About** shows the installed version. **GitHub** opens the repository. **Check updates** checks the latest published release. When a newer installer exists, select **Install update** to download and launch it. The installer can also check at Windows startup and prompts before installing.
 
 Waveforms are scanned with FFmpeg in the background and cached under Local AppData. VLC is the fallback decoder. Test physical audio routing, latency and display placement before a performance.
+
+The dark Windows interface draws on [FerroUI](https://github.com/wieslawsoltes/FerroUI)'s WinUI design language. StagePlay retains its native Win32 controls and VLC window integration. The FerroUI framework is not bundled.
 
 ## Build
 

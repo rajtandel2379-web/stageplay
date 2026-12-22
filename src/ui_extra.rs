@@ -1,6 +1,6 @@
 use super::*;
 use std::{cell::Cell, sync::atomic::AtomicUsize};
-pub const THEME_NAMES: [&str; 4] = ["Mint", "Ocean", "Amber", "Violet"];
+pub const THEME_NAMES: [&str; 4] = ["Cyan", "Mint", "Amber", "Violet"];
 pub struct Palette {
     pub bg: u32,
     pub panel: u32,
@@ -11,36 +11,36 @@ pub struct Palette {
 }
 static THEMES: [Palette; 4] = [
     Palette {
-        bg: 0x201c18,
-        panel: 0x2b2723,
-        border: 0x403a33,
-        muted: 0xb5aaa0,
-        text: 0xece8e4,
-        accent: 0xb4db8c,
+        bg: 0x00202020,
+        panel: 0x002b2b2b,
+        border: 0x003d3d3d,
+        muted: 0x00c5c5c5,
+        text: 0x00f5f5f5,
+        accent: 0x00ffcd60,
     },
     Palette {
-        bg: 0x291e13,
-        panel: 0x352a1d,
-        border: 0x514334,
-        muted: 0xc1ad96,
-        text: 0xf2ece4,
-        accent: 0xefbd68,
+        bg: 0x00202020,
+        panel: 0x002b2b2b,
+        border: 0x003d3d3d,
+        muted: 0x00c5c5c5,
+        text: 0x00f5f5f5,
+        accent: 0x00a8e59d,
     },
     Palette {
-        bg: 0x171d25,
-        panel: 0x222c37,
-        border: 0x394756,
-        muted: 0x9eafbf,
-        text: 0xe8edf4,
-        accent: 0x62bdff,
+        bg: 0x00202020,
+        panel: 0x002b2b2b,
+        border: 0x003d3d3d,
+        muted: 0x00c5c5c5,
+        text: 0x00f5f5f5,
+        accent: 0x0070c7ff,
     },
     Palette {
-        bg: 0x251a26,
-        panel: 0x332739,
-        border: 0x4d3a54,
-        muted: 0xbcaac4,
-        text: 0xf0e7f3,
-        accent: 0xd598e8,
+        bg: 0x00202020,
+        panel: 0x002b2b2b,
+        border: 0x003d3d3d,
+        muted: 0x00c5c5c5,
+        text: 0x00f5f5f5,
+        accent: 0x00f1a7c9,
     },
 ];
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -433,7 +433,6 @@ pub const ALL: &str = "All files";
 pub const WM_FILES: u32 = WM_APP + 3;
 pub const NEW_PLAYLIST: i32 = 215;
 pub const FOLDER: i32 = 216;
-pub const TOAST: i32 = 501;
 pub const PLAYLIST: i32 = 214;
 pub const LOGO: i32 = 200;
 pub const TEXTMODE: i32 = 318;
@@ -445,7 +444,18 @@ impl State {
             out.push_str(&format!("P|{}\n", hex(p)));
         }
         for e in &self.entries {
-            if e.stream_url.is_some() {
+            if let Some(id) = &e.youtube_id {
+                out.push_str(&format!(
+                    "Y|{}|{}|{}|{}\n",
+                    id,
+                    hex(&e.name),
+                    e.video as u8,
+                    e.playlists
+                        .iter()
+                        .map(|p| hex(p))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
                 continue;
             }
             out.push_str(&format!(
@@ -486,6 +496,19 @@ impl State {
                             video: *v == "1",
                             playlists: lists.split(',').filter_map(unhex).collect(),
                             stream_url: None,
+                            youtube_id: None,
+                        });
+                    }
+                }
+                ["Y", id, n, v, lists] if crate::catalog::valid_id(id) => {
+                    if let Some(name) = unhex(n) {
+                        self.entries.push(Entry {
+                            path: PathBuf::from(format!("YouTube {id}")),
+                            name,
+                            video: *v == "1",
+                            playlists: lists.split(',').filter_map(unhex).collect(),
+                            stream_url: None,
+                            youtube_id: Some((*id).into()),
                         });
                     }
                 }
@@ -533,6 +556,7 @@ impl State {
                     video,
                     playlists,
                     stream_url: None,
+                    youtube_id: None,
                 });
                 count += 1;
             }
@@ -555,7 +579,6 @@ impl State {
             self.current_playlist = name;
             self.fill_playlists();
             self.selected = None;
-            self.stop_preview();
             self.cancel_wave();
             self.refresh_list();
             self.save_library();
@@ -565,9 +588,13 @@ impl State {
     pub fn cancel_wave(&mut self) {
         if let Some(w) = self.wave.take() {
             if !self
-                .live_wave
+                .preview_wave
                 .as_ref()
-                .is_some_and(|live| Arc::ptr_eq(live, &w))
+                .is_some_and(|preview| Arc::ptr_eq(preview, &w))
+                && !self
+                    .live_wave
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, &w))
             {
                 w.cancel.store(true, Ordering::Relaxed);
             }
@@ -582,7 +609,6 @@ impl State {
             self.current_playlist = p.clone();
         }
         self.selected = None;
-        self.stop_preview();
         self.cancel_wave();
         self.refresh_list();
         text(self.ctl(205), "Select a file to prepare it.");
@@ -626,9 +652,18 @@ impl State {
             AppendMenuW(menu, MF_STRING, 612, wide("New playlist").as_ptr());
             if hit && self.selected.is_some() {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                AppendMenuW(menu, MF_STRING, 613, wide("Rename file").as_ptr());
+                let stream = self
+                    .selected
+                    .is_some_and(|i| self.entries[i].youtube_id.is_some());
+                if stream {
+                    AppendMenuW(menu, MF_STRING, 616, wide("Download to library…").as_ptr());
+                } else {
+                    AppendMenuW(menu, MF_STRING, 613, wide("Rename file").as_ptr());
+                }
                 AppendMenuW(menu, MF_STRING, 614, wide("Remove from library").as_ptr());
-                AppendMenuW(menu, MF_STRING, 615, wide("Delete file from disk").as_ptr());
+                if !stream {
+                    AppendMenuW(menu, MF_STRING, 615, wide("Delete file from disk").as_ptr());
+                }
                 for (i, p) in self
                     .playlists
                     .iter()
@@ -663,6 +698,7 @@ impl State {
                 613 => self.rename_file(),
                 614 => self.remove_file(false),
                 615 => self.remove_file(true),
+                616 => self.download_queued(),
                 n if n >= 700 => {
                     let i = (n - 700) as usize;
                     if let (Some(idx), Some(p)) = (self.selected, self.playlists.get(i)) {
@@ -678,17 +714,14 @@ impl State {
         }
     }
     fn file_in_use(&self, idx: usize) -> bool {
-        !self.live.is_null()
-            && self.entries[idx]
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                == self.live_name
+        let path = &self.entries[idx].path;
+        (!self.live.is_null() && self.last_live.as_ref().is_some_and(|s| &s.path == path))
+            || (!self.preview.is_null()
+                && self.last_preview.as_ref().is_some_and(|s| &s.path == path))
     }
     fn rename_file(&mut self) {
         let Some(i) = self.selected else { return };
-        if self.entries[i].stream_url.is_some() {
+        if self.entries[i].youtube_id.is_some() {
             self.status("YouTube streams cannot be renamed. Download the file first.");
             return;
         }
@@ -718,7 +751,6 @@ impl State {
             self.status("A file with that name already exists.");
             return;
         }
-        self.stop_preview();
         self.cancel_wave();
         match std::fs::rename(&old, &dest) {
             Ok(()) => {
@@ -733,7 +765,7 @@ impl State {
     }
     fn remove_file(&mut self, disk: bool) {
         let Some(i) = self.selected else { return };
-        if disk && self.entries[i].stream_url.is_some() {
+        if disk && self.entries[i].youtube_id.is_some() {
             self.status("This stream has no local file to delete.");
             return;
         }
@@ -758,7 +790,6 @@ impl State {
                 return;
             }
         }
-        self.stop_preview();
         self.cancel_wave();
         if disk {
             if let Err(e) = std::fs::remove_file(&self.entries[i].path) {
@@ -960,6 +991,9 @@ fn prompt(parent: HWND, title: &str, label: &str, initial: &str) -> Option<Strin
         SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
         let mut msg: MSG = std::mem::zeroed();
         while !p.done && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if desktop::edit_shortcut(&msg) {
+                continue;
+            }
             if msg.message == WM_KEYDOWN && (msg.wParam == 13 || msg.wParam == 27) {
                 SendMessageW(h, WM_COMMAND, if msg.wParam == 13 { 1 } else { 2 }, 0);
                 continue;

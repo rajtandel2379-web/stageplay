@@ -17,6 +17,8 @@ use windows_sys::Win32::{
 };
 #[path = "ui_catalog.rs"]
 mod catalog_ui;
+#[path = "ui_desktop.rs"]
+mod desktop;
 #[path = "ui_extra.rs"]
 mod extra;
 use extra::{set_theme, theme};
@@ -351,6 +353,7 @@ const TRANSITION: i32 = 227;
 const LIVE_VOLUME: i32 = 228;
 const PREVIEW_VOLUME: i32 = 229;
 struct Settings {
+    queue_width: i32,
     theme: usize,
     master: i32,
     text_controls: bool,
@@ -367,6 +370,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            queue_width: 300,
             theme: 0,
             master: 100,
             text_controls: false,
@@ -389,6 +393,9 @@ impl Settings {
             for line in t.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k {
+                        "queue_width" => {
+                            s.queue_width = v.parse::<i32>().unwrap_or(300).clamp(190, 900)
+                        }
                         "theme" => s.theme = v.parse::<usize>().unwrap_or(0).min(3),
                         "master" => s.master = v.parse::<i32>().unwrap_or(100).clamp(0, 100),
                         "text_controls" => s.text_controls = v == "1",
@@ -421,8 +428,13 @@ impl Settings {
         std::fs::write(
             path,
             format!(
-                "theme={}\nmaster={}\ntext_controls={}\npreview_volume={}\n{}",
-                self.theme, self.master, self.text_controls as u8, self.preview_volume, data
+                "theme={}\nmaster={}\ntext_controls={}\npreview_volume={}\nqueue_width={}\n{}",
+                self.theme,
+                self.master,
+                self.text_controls as u8,
+                self.preview_volume,
+                self.queue_width,
+                data
             ),
         )
     }
@@ -433,6 +445,17 @@ struct Entry {
     name: String,
     playlists: Vec<String>,
     stream_url: Option<String>,
+    youtube_id: Option<String>,
+}
+#[derive(Clone)]
+struct PlaybackSource {
+    path: PathBuf,
+    name: String,
+    video: bool,
+    stream_url: Option<String>,
+    youtube_id: Option<String>,
+    wave: Option<Arc<WaveData>>,
+    cue: i64,
 }
 struct State {
     hwnd: HWND,
@@ -488,6 +511,16 @@ struct State {
     catalog_open: bool,
     catalog_busy: bool,
     catalog_results: Vec<crate::catalog::Item>,
+    toast_window: HWND,
+    mini: HWND,
+    queue_window: HWND,
+    queue_width: i32,
+    queue_undocked: bool,
+    last_live: Option<PlaybackSource>,
+    last_preview: Option<PlaybackSource>,
+    preview_name: String,
+    playback_request: u64,
+    queue_collapsed: bool,
 }
 fn monitor_list() -> Vec<RECT> {
     unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
@@ -568,6 +601,10 @@ impl State {
         self.add("BUTTON", "About", BS_PUSHBUTTON, 218);
         self.add("BUTTON", "Check updates", BS_PUSHBUTTON, 219);
         self.add("BUTTON", "GitHub", BS_PUSHBUTTON, 220);
+        self.add("BUTTON", "Mini", BS_PUSHBUTTON, desktop::MINI_SHOW);
+        self.add("BUTTON", "Queue", BS_PUSHBUTTON, desktop::QUEUE_TOGGLE);
+        self.add("BUTTON", "Float", BS_PUSHBUTTON, desktop::QUEUE_DOCK);
+        self.add("StagePlaySplitter", "", 0, desktop::SPLITTER);
         self.add("BUTTON", "Folder", BS_PUSHBUTTON, extra::FOLDER);
         self.add(
             "COMBOBOX",
@@ -585,22 +622,28 @@ impl State {
         self.add("StagePlayMeters", "", 0, 222);
         self.add("STATIC", "Estimated peaks · dBFS / gain dB", 0, 223);
         self.add("STATIC", "Master", 0, 405);
-        self.add("STATIC", "", 0, extra::TOAST);
         unsafe {
-            ShowWindow(self.ctl(extra::TOAST), SW_HIDE);
             extra::set_knob(self.ctl(extra::MASTER), self.settings.master);
         }
         self.add("STATIC", "MEDIA QUEUE", 0, 202);
         self.add(
             "LISTBOX",
             "",
-            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
+            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | LBS_NOINTEGRALHEIGHT | 0x0010 | 0x0040,
             203,
         );
+        unsafe {
+            SendMessageW(self.ctl(203), LB_SETITEMHEIGHT, 0, 44);
+        }
         self.add("BUTTON", "Remove", BS_PUSHBUTTON, ID_CLEAR);
         self.add("STATIC", "CUE / PREVIEW", 0, 204);
         self.add("STATIC", "Select a file to prepare it.", SS_LEFT, 205);
-        self.add("STATIC", "", SS_BLACKRECT, 206);
+        self.add(
+            "STATIC",
+            "Video preview opens in Mini player",
+            0x0001 | 0x0200,
+            206,
+        );
         self.add("StagePlayWave", "", 0, 207);
         self.add("STATIC", "Start time", 0, 208);
         self.add("EDIT", "00:00.000", WS_BORDER | ES_AUTOHSCROLL, 209);
@@ -805,11 +848,12 @@ impl State {
             self.place(218, 318, 13, 68, 30);
             self.place(219, 392, 13, 120, 30);
             self.place(220, 518, 13, 66, 30);
+            self.place(desktop::MINI_SHOW, 686, 13, 64, 30);
+            show(desktop::MINI_SHOW, true);
             for id in [extra::LOGO, 201, 221, 217, ID_SETTINGS, 212, 218, 219, 220] {
                 show(id, true);
             }
             self.place(212, 18, h - 26, w - 36, 20);
-            self.place(extra::TOAST, w - 300, h - 68, 280, 34);
             let player_ids = [
                 ID_AUDIO,
                 ID_VIDEO,
@@ -846,6 +890,9 @@ impl State {
                 PREVIEW_VOLUME,
                 230,
                 231,
+                desktop::QUEUE_TOGGLE,
+                desktop::QUEUE_DOCK,
+                desktop::SPLITTER,
             ];
             for id in player_ids {
                 show(id, !self.settings_open && !self.catalog_open);
@@ -884,6 +931,32 @@ impl State {
                 show(id, self.settings_open);
             }
             self.catalog_layout(w, h);
+            for id in desktop::QUEUE_IDS {
+                show(
+                    id,
+                    (self.queue_undocked && !self.queue_collapsed)
+                        || (!self.queue_undocked
+                            && !self.settings_open
+                            && !self.catalog_open
+                            && !self.queue_collapsed),
+                );
+            }
+            show(
+                desktop::QUEUE_DOCK,
+                (self.queue_undocked && !self.queue_collapsed)
+                    || (!self.queue_undocked
+                        && !self.settings_open
+                        && !self.catalog_open
+                        && !self.queue_collapsed),
+            );
+            show(
+                desktop::SPLITTER,
+                !self.settings_open
+                    && !self.catalog_open
+                    && !self.queue_undocked
+                    && !self.queue_collapsed,
+            );
+            self.queue_layout();
             if self.settings_open {
                 let lx = 26;
                 let rx = (w * 51 / 100).max(400);
@@ -949,14 +1022,20 @@ impl State {
             self.place(ID_VIDEO, 90, 61, 66, 30);
             self.place(ID_ADD, 166, 61, 92, 30);
             self.place(extra::FOLDER, 264, 61, 78, 30);
-            let left = (w * 30 / 100).clamp(230, 370);
-            let x = left + 30;
+            self.place(desktop::QUEUE_TOGGLE, 350, 61, 78, 30);
+            let left = self.queue_width.clamp(190, (w - 440).max(190));
+            let docked = !self.queue_undocked && !self.queue_collapsed;
+            let x = if docked { left + 30 } else { 18 };
             let right = (w - x - 18).max(260);
-            self.place(202, 18, 102, left, 22);
-            self.place(extra::PLAYLIST, 18, 128, left - 48, 160);
-            self.place(extra::NEW_PLAYLIST, left - 24, 128, 36, 28);
-            self.place(203, 18, 164, left - 12, h - 239);
-            self.place(ID_CLEAR, 18, h - 66, 90, 28);
+            if docked {
+                self.place(202, 18, 102, left - 76, 22);
+                self.place(desktop::QUEUE_DOCK, left - 58, 100, 60, 27);
+                self.place(extra::PLAYLIST, 18, 132, left - 48, 160);
+                self.place(extra::NEW_PLAYLIST, left - 24, 132, 36, 28);
+                self.place(203, 18, 168, left - 12, h - 243);
+                self.place(ID_CLEAR, 18, h - 66, 90, 28);
+                self.place(desktop::SPLITTER, left + 12, 102, 6, h - 150);
+            }
             self.place(204, x, 102, right - 140, 22);
             self.place(213, x + right - 140, 102, 140, 22);
             self.place(205, x, 126, right, 24);
@@ -1012,12 +1091,7 @@ impl State {
     }
     fn status(&self, s: &str) {
         text(self.ctl(212), s);
-        text(self.ctl(extra::TOAST), s);
-        self.toast_until
-            .set(Some(Instant::now() + std::time::Duration::from_secs(3)));
-        unsafe {
-            ShowWindow(self.ctl(extra::TOAST), SW_SHOWNA);
-        }
+        self.toast(s);
     }
     fn refresh_list(&self) {
         unsafe {
@@ -1056,15 +1130,24 @@ impl State {
         if idx == self.selected {
             return;
         }
-        self.stop_preview();
         self.cancel_wave();
         self.selected = idx;
         self.cue = 0;
         text(self.ctl(209), "00:00.000");
         if let Some(i) = idx {
             let p = self.entries[i].path.clone();
-            text(self.ctl(205), &self.entries[i].name);
-            if self.entries[i].stream_url.is_none() {
+            if self.entries[i].youtube_id.is_some() {
+                text(
+                    self.ctl(205),
+                    &format!(
+                        "STREAMING FROM YOUTUBE · NOT DOWNLOADED  |  {}",
+                        self.entries[i].name
+                    ),
+                );
+            } else {
+                text(self.ctl(205), &self.entries[i].name);
+            }
+            if self.entries[i].youtube_id.is_none() {
                 self.wave = Some(start_wave(self.v.clone(), p));
                 self.status("Preparing waveform");
             } else {
@@ -1137,6 +1220,28 @@ impl State {
             self.status("Select a media file first.");
             return;
         };
+        let Some(cue) = self.cue_value() else { return };
+        let e = &self.entries[i];
+        let source = PlaybackSource {
+            path: e.path.clone(),
+            name: e.name.clone(),
+            video: e.video,
+            stream_url: e.stream_url.clone(),
+            youtube_id: e.youtube_id.clone(),
+            wave: self.wave.clone(),
+            cue,
+        };
+        self.start_source(source, live, fade, transition);
+    }
+    fn start_source(&mut self, source: PlaybackSource, live: bool, fade: bool, transition: bool) {
+        self.playback_request = self.playback_request.wrapping_add(1);
+        if source.youtube_id.is_some() {
+            self.resolve_source(source, live, fade, transition, self.playback_request);
+            return;
+        }
+        self.play_source(source, live, fade, transition);
+    }
+    fn play_source(&mut self, source: PlaybackSource, live: bool, fade: bool, transition: bool) {
         if !live
             && !self.live.is_null()
             && (self.settings.preview_device == self.live_device
@@ -1148,15 +1253,15 @@ impl State {
             );
             return;
         }
-        let Some(cue) = self.cue_value() else { return };
-        let path = self.entries[i].path.clone();
-        let video = self.entries[i].video;
+        let cue = source.cue;
+        let path = source.path.clone();
+        let video = source.video;
         if transition && (video || (!self.live.is_null() && self.live_video)) {
             self.status("Crossfade is available for audio tracks.");
             return;
         }
         unsafe {
-            let player = if let Some(url) = &self.entries[i].stream_url {
+            let player = if let Some(url) = &source.stream_url {
                 vlc::make_stream_player(&self.v, self.inst, url, video)
             } else {
                 vlc::make_player(&self.v, self.inst, &path, Some(cue), video)
@@ -1221,24 +1326,25 @@ impl State {
                     self.settings.volume * self.settings.master / 100
                 };
                 self.live = p;
-                self.live_wave = self.wave.clone();
-                self.pending_live = if self.entries[i].stream_url.is_some() && cue > 0 {
+                self.live_wave = source.wave.clone();
+                self.pending_live = if source.stream_url.is_some() && cue > 0 {
                     Some(cue)
                 } else {
                     None
                 };
                 self.live_video = video;
                 self.live_started = None;
-                self.live_name = self.entries[i].name.clone();
+                self.live_name = source.name.clone();
             } else {
                 self.stop_preview();
                 self.set_device(p, &self.settings.preview_device);
                 if video {
-                    (self.v.libvlc_media_player_set_hwnd)(p, self.ctl(206) as _);
+                    (self.v.libvlc_media_player_set_hwnd)(p, self.mini_video() as _);
                 }
                 self.preview = p;
-                self.preview_wave = self.wave.clone();
-                self.pending_preview = if self.entries[i].stream_url.is_some() && cue > 0 {
+                self.preview_wave = source.wave.clone();
+                self.preview_name = source.name.clone();
+                self.pending_preview = if source.stream_url.is_some() && cue > 0 {
                     Some(cue)
                 } else {
                     None
@@ -1258,11 +1364,14 @@ impl State {
                 return;
             }
             if live {
+                self.last_live = Some(source);
                 text(self.ctl(211), &self.live_name);
                 self.status("Live playback started.");
             } else {
+                self.last_preview = Some(source);
                 self.status("Preview playing.");
             }
+            self.show_mini();
         }
     }
     fn show_output(&self) {
@@ -1285,6 +1394,7 @@ impl State {
         }
     }
     fn stop_live(&mut self) {
+        self.playback_request = self.playback_request.wrapping_add(1);
         if self.live.is_null() {
             return;
         }
@@ -1300,8 +1410,11 @@ impl State {
     fn tick(&mut self) {
         unsafe {
             if self.toast_until.get().is_some_and(|t| Instant::now() >= t) {
-                ShowWindow(self.ctl(extra::TOAST), SW_HIDE);
+                ShowWindow(self.toast_window, SW_HIDE);
                 self.toast_until.set(None);
+            }
+            if !self.mini.is_null() && IsWindowVisible(self.mini) != 0 {
+                self.update_mini();
             }
             let duration = self
                 .wave
@@ -1480,6 +1593,24 @@ impl State {
         }
     }
     fn command(&mut self, id: i32, notify: u32) {
+        if self.mini_command(id) {
+            return;
+        }
+        match id {
+            desktop::QUEUE_DOCK => {
+                self.dock_queue();
+                return;
+            }
+            desktop::QUEUE_TOGGLE => {
+                self.toggle_queue();
+                return;
+            }
+            616 => {
+                self.download_queued();
+                return;
+            }
+            _ => (),
+        }
         if self.catalog_command(id, notify) {
             return;
         }
@@ -1506,7 +1637,6 @@ impl State {
                 if self.mode_video != video {
                     self.mode_video = video;
                     self.selected = None;
-                    self.stop_preview();
                     self.cancel_wave();
                     text(self.ctl(205), "Select a file to prepare it.");
                     self.refresh_list();
@@ -1522,10 +1652,12 @@ impl State {
             ID_PREVIEW => self.play(false),
             ID_LIVE => self.play(true),
             ID_PSTOP => {
+                self.playback_request = self.playback_request.wrapping_add(1);
                 self.stop_preview();
                 self.status("Preview stopped.");
             }
             ID_STOP => {
+                self.playback_request = self.playback_request.wrapping_add(1);
                 self.stop_live_now();
                 self.status("Live stopped.");
             }
@@ -1547,10 +1679,7 @@ impl State {
             }
             ID_CLEAR => {
                 if let Some(i) = self.selected.take() {
-                    self.stop_preview();
-                    if let Some(w) = self.wave.take() {
-                        w.cancel.store(true, Ordering::Relaxed);
-                    }
+                    self.cancel_wave();
                     self.entries.remove(i);
                     self.refresh_list();
                     text(self.ctl(205), "Select a file to prepare it.");
@@ -1915,7 +2044,7 @@ unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let dc = BeginPaint(h, &mut ps);
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(h, &mut r);
-            let bg = CreateSolidBrush(0x0028201b);
+            let bg = CreateSolidBrush(theme().panel);
             FillRect(dc, &r, bg);
             DeleteObject(bg);
             let parent = GetParent(h);
@@ -1924,14 +2053,14 @@ unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let s = &*ptr;
                 let mid = r.bottom / 2;
                 if let Some(w) = &s.wave {
-                    let pen = CreatePen(PS_SOLID, 1, 0x00675d50);
+                    let pen = CreatePen(PS_SOLID, 1, theme().border);
                     let old = SelectObject(dc, pen);
                     MoveToEx(dc, 0, mid, null_mut());
                     LineTo(dc, r.right, mid);
                     SelectObject(dc, old);
                     DeleteObject(pen);
                     if let Ok(peaks) = w.peaks.lock() {
-                        let pen = CreatePen(PS_SOLID, 1, 0x00bda663);
+                        let pen = CreatePen(PS_SOLID, 1, theme().accent);
                         let old = SelectObject(dc, pen);
                         for x in 0..r.right {
                             let i = (x as usize * BINS / r.right.max(1) as usize).min(BINS - 1);
@@ -1952,7 +2081,9 @@ unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         LineTo(dc, x, r.bottom);
                         SelectObject(dc, old);
                         DeleteObject(pen);
-                        if !s.preview.is_null() {
+                        if !s.preview.is_null()
+                            && s.preview_wave.as_ref().is_some_and(|p| Arc::ptr_eq(p, w))
+                        {
                             let time = (s.v.libvlc_media_player_get_time)(s.preview).clamp(0, len);
                             let x = (time * r.right as i64 / len) as i32;
                             let pen = CreatePen(PS_SOLID, 2, theme().accent);
@@ -1966,7 +2097,7 @@ unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 } else {
                     let stream = s
                         .selected
-                        .is_some_and(|i| s.entries[i].stream_url.is_some());
+                        .is_some_and(|i| s.entries[i].youtube_id.is_some());
                     let mut label = wide(if stream {
                         "Download this stream to generate its waveform."
                     } else {
@@ -2003,14 +2134,15 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         match msg {
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let dc = wp as HDC;
-                if lp as HWND == s.ctl(extra::TOAST) {
-                    SetTextColor(dc, theme().accent);
-                    SetBkColor(dc, theme().panel);
-                    return s.panel as LRESULT;
-                }
                 SetTextColor(
                     dc,
-                    if msg == WM_CTLCOLORSTATIC {
+                    if lp as HWND == s.ctl(205)
+                        && s.selected
+                            .and_then(|i| s.entries.get(i))
+                            .is_some_and(|e| e.youtube_id.is_some())
+                    {
+                        0x009999ff
+                    } else if msg == WM_CTLCOLORSTATIC {
                         theme().text
                     } else {
                         theme().text
@@ -2032,6 +2164,10 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             WM_DRAWITEM => {
                 let d = &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+                if d.CtlID == 203 {
+                    desktop::draw_queue(s, d);
+                    return 1;
+                }
                 let active = d.CtlID == ID_LIVE as u32
                     || (d.CtlID == 239 && s.catalog_open)
                     || (d.CtlID == 217 && !s.settings_open && !s.catalog_open)
@@ -2128,6 +2264,20 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 s.catalog_event(event);
                 return 0;
             }
+            desktop::WM_SPLIT => {
+                if !s.queue_undocked && !s.queue_collapsed {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut r);
+                    s.queue_width = (wp as i32 - 15).clamp(190, (r.right - 440).clamp(190, 900));
+                    s.settings.queue_width = s.queue_width;
+                    s.layout();
+                }
+                return 0;
+            }
+            desktop::WM_QUEUE_SIZE => {
+                s.queue_layout();
+                return 0;
+            }
             extra::WM_UPDATE => {
                 let (manual, result) = *Box::from_raw(
                     lp as *mut (bool, Result<Option<crate::update::Release>, String>),
@@ -2135,6 +2285,20 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 s.checking_update = false;
                 match result {
                     Ok(Some(r)) => {
+                        if !s
+                            .update
+                            .as_ref()
+                            .is_some_and(|old| old.version == r.version)
+                        {
+                            crate::notifications::show(
+                                h,
+                                "StagePlay update available",
+                                &format!(
+                                    "Version {} is ready. Open StagePlay to install it.",
+                                    r.version
+                                ),
+                            );
+                        }
                         s.status(&format!(
                             "StagePlay by Raj Tandel {} is available.",
                             r.version
@@ -2276,12 +2440,14 @@ pub fn run() -> Result<(), String> {
         let _ = std::fs::create_dir_all(&cfg);
         let settings_path = cfg.join("settings.ini");
         let mut settings = Settings::read(&settings_path);
+        let queue_width = settings.queue_width;
         set_theme(settings.theme);
         let bg = CreateSolidBrush(theme().bg);
         let panel = CreateSolidBrush(theme().panel);
         register("StagePlayMain", Some(main_proc), bg)?;
         register("StagePlayWave", Some(wave_proc), bg)?;
         register("StagePlaySeek", Some(seek_proc), bg)?;
+        desktop::register_desktop()?;
         register("StagePlayKnob", Some(extra::knob_proc), bg)?;
         register("StagePlayMeters", Some(extra::meter_proc), bg)?;
         register("StagePlayLogo", Some(extra::logo_proc), bg)?;
@@ -2419,17 +2585,29 @@ pub fn run() -> Result<(), String> {
             catalog_open: false,
             catalog_busy: false,
             catalog_results: vec![],
+            toast_window: null_mut(),
+            mini: null_mut(),
+            queue_window: null_mut(),
+            queue_width,
+            queue_undocked: false,
+            queue_collapsed: false,
+            last_live: None,
+            last_preview: None,
+            preview_name: String::new(),
+            playback_request: 0,
             playlists: vec![extra::ALL.into()],
             current_playlist: extra::ALL.into(),
             library_path: cfg.join("library.txt"),
             toast_until: std::cell::Cell::new(None),
         });
         s.load_library();
+        s.init_desktop();
         s.init_controls();
         s.refresh_list();
         s.layout();
         SendMessageW(s.ctl(201), WM_SETFONT, title_font as usize, 1);
         SetWindowLongPtrW(h, GWLP_USERDATA, &mut *s as *mut State as isize);
+        crate::notifications::register(h);
         SetTimer(h, 1, 50, None);
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
@@ -2437,6 +2615,9 @@ pub fn run() -> Result<(), String> {
         s.check_update(false);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if desktop::edit_shortcut(&msg) {
+                continue;
+            }
             if msg.message == WM_KEYDOWN && msg.wParam == 13 && s.catalog_enter() {
                 continue;
             }
@@ -2458,6 +2639,10 @@ pub fn run() -> Result<(), String> {
             DispatchMessageW(&msg);
         }
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        crate::notifications::remove(h);
+        DestroyWindow(s.toast_window);
+        DestroyWindow(s.mini);
+        DestroyWindow(s.queue_window);
         if let Some(w) = s.wave.take() {
             w.cancel.store(true, Ordering::Relaxed);
         }

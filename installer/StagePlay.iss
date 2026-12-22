@@ -42,5 +42,6 @@ Name: "{group}\Uninstall StagePlay by Raj Tandel"; Filename: "{uninstallexe}"; T
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "StagePlayByRajTandelUpdate"; ValueData: """{app}\stageplay.exe"" --check-at-boot"; Tasks: bootcheck; Flags: uninsdeletevalue
 
 [Run]
+Filename: "{app}\stageplay.exe"; Parameters: "--notify-installed"; Flags: runhidden nowait
 Filename: "{app}\stageplay.exe"; Description: "Launch StagePlay by Raj Tandel"; Flags: nowait postinstall skipifsilent
 

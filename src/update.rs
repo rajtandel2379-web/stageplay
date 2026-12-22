@@ -118,6 +118,10 @@ pub fn open(target: &str) -> Result<(), String> {
 }
 pub fn boot_check() {
     if let Ok(Some(r)) = check() {
+        crate::notifications::background(
+            "StagePlay update available",
+            &format!("Version {} is ready to install.", r.version),
+        );
         unsafe {
             let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             let msg = format!(

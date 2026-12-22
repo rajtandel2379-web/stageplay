@@ -26,8 +26,15 @@ const CONTROLS: [i32; 10] = [
 
 pub(super) enum Event {
     Search(Result<Vec<Item>, String>),
-    Stream(Item, bool, Result<String, String>),
     Download(Result<PathBuf, String>),
+    Resolve(
+        PlaybackSource,
+        bool,
+        bool,
+        bool,
+        u64,
+        Result<String, String>,
+    ),
 }
 
 fn base() -> PathBuf {
@@ -72,6 +79,61 @@ fn folder(hwnd: HWND) -> Option<PathBuf> {
 }
 
 impl State {
+    pub(super) fn resolve_source(
+        &self,
+        source: PlaybackSource,
+        live: bool,
+        fade: bool,
+        transition: bool,
+        request: u64,
+    ) {
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let result = catalog::stream(
+                &base(),
+                source.youtube_id.as_deref().unwrap_or(""),
+                source.video,
+            );
+            send(
+                hwnd,
+                Event::Resolve(source, live, fade, transition, request, result),
+            );
+        });
+        self.status("Preparing YouTube stream…");
+    }
+    pub(super) fn download_queued(&mut self) {
+        let Some(i) = self.selected else { return };
+        let Some(id) = self.entries[i].youtube_id.clone() else {
+            return;
+        };
+        let video = self.entries[i].video;
+        if self.catalog_busy {
+            self.status("A YouTube task is already running.");
+            return;
+        }
+        let consent = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide("Download only content you own or have permission to download. Continue?")
+                    .as_ptr(),
+                wide("YouTube download").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        if consent != IDYES {
+            return;
+        }
+        let Some(dir) = folder(self.hwnd) else { return };
+        self.catalog_busy = true;
+        self.status("Downloading YouTube media…");
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            send(
+                hwnd,
+                Event::Download(catalog::download(&base(), &id, video, &dir)),
+            )
+        });
+    }
     pub(super) fn init_catalog(&mut self) {
         for (id, class, label, style) in [
             (TAB, "BUTTON", "YouTube", 0),
@@ -177,8 +239,8 @@ impl State {
                 return true;
             };
             let video = id == VIDEO || id == SAVE_VIDEO;
-            let hwnd = self.hwnd as usize;
             if id == SAVE_AUDIO || id == SAVE_VIDEO {
+                let hwnd = self.hwnd as usize;
                 let consent = unsafe {
                     MessageBoxW(self.hwnd,
                     wide("Download only content you own or have permission to download. Continue?").as_ptr(),
@@ -199,12 +261,7 @@ impl State {
                     )
                 });
             } else {
-                self.catalog_busy = true;
-                text(self.ctl(INFO), "Preparing stream…");
-                std::thread::spawn(move || {
-                    let result = catalog::stream(&base(), &item.id, video);
-                    send(hwnd, Event::Stream(item, video, result));
-                });
+                self.add_youtube_item(item, video);
             }
             return true;
         }
@@ -215,8 +272,22 @@ impl State {
     }
 
     pub(super) fn catalog_event(&mut self, event: Event) {
-        self.catalog_busy = false;
+        if !matches!(event, Event::Resolve(..)) {
+            self.catalog_busy = false;
+        }
         match event {
+            Event::Resolve(mut source, live, fade, transition, request, result) => {
+                if request != self.playback_request {
+                    return;
+                }
+                match result {
+                    Ok(url) => {
+                        source.stream_url = Some(url);
+                        self.play_source(source, live, fade, transition);
+                    }
+                    Err(e) => self.status(&e),
+                }
+            }
             Event::Search(Ok(items)) => unsafe {
                 self.catalog_results = items;
                 SendMessageW(self.ctl(RESULTS), LB_RESETCONTENT, 0, 0);
@@ -237,33 +308,6 @@ impl State {
                     &format!("{} results", self.catalog_results.len()),
                 );
             },
-            Event::Stream(item, video, Ok(url)) => {
-                if !self.catalog_open {
-                    self.status("Stream ready. Open YouTube to select it again.");
-                    return;
-                }
-                self.stop_preview();
-                self.cancel_wave();
-                self.selected = None;
-                self.mode_video = video;
-                self.current_playlist = extra::ALL.into();
-                self.fill_playlists();
-                self.entries.push(Entry {
-                    path: PathBuf::from(format!("YouTube {}", item.id)),
-                    name: item.title,
-                    video,
-                    playlists: vec![],
-                    stream_url: Some(url),
-                });
-                self.show_settings(false);
-                self.refresh_list();
-                let n = self.entries.iter().filter(|e| self.visible(e)).count();
-                unsafe {
-                    SendMessageW(self.ctl(203), LB_SETCURSEL, n.saturating_sub(1), 0);
-                }
-                self.select();
-                self.status("Stream ready. Choose Preview or Play direct.");
-            }
             Event::Download(Ok(path)) => {
                 self.add_paths(vec![path]);
                 text(
@@ -272,11 +316,46 @@ impl State {
                 );
                 self.status("Download complete and added to the library.");
             }
-            Event::Search(Err(e)) | Event::Stream(_, _, Err(e)) | Event::Download(Err(e)) => {
+            Event::Search(Err(e)) | Event::Download(Err(e)) => {
                 text(self.ctl(INFO), &e);
                 self.status(&e);
             }
         }
+    }
+
+    fn add_youtube_item(&mut self, item: Item, video: bool) {
+        self.cancel_wave();
+        self.selected = None;
+        self.mode_video = video;
+        self.current_playlist = extra::ALL.into();
+        self.fill_playlists();
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.youtube_id.as_deref() == Some(&item.id) && e.video == video);
+        let index = index.unwrap_or_else(|| {
+            self.entries.push(Entry {
+                path: PathBuf::from(format!("YouTube {}", item.id)),
+                name: item.title,
+                video,
+                playlists: vec![],
+                stream_url: None,
+                youtube_id: Some(item.id),
+            });
+            self.entries.len() - 1
+        });
+        self.save_library();
+        self.show_settings(false);
+        self.refresh_list();
+        let n = self.entries[..index]
+            .iter()
+            .filter(|e| self.visible(e))
+            .count();
+        unsafe {
+            SendMessageW(self.ctl(203), LB_SETCURSEL, n, 0);
+        }
+        self.select();
+        self.status("YouTube stream selected. Choose Preview or Play direct.");
     }
 
     pub(super) fn catalog_enter(&mut self) -> bool {
