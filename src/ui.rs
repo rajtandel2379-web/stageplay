@@ -78,7 +78,7 @@ fn parse_time(s: &str) -> Option<i64> {
         None
     }
 }
-const BINS: usize = 800;
+const BINS: usize = 8192;
 struct WaveData {
     peaks: Mutex<Vec<f32>>,
     frames: AtomicU64,
@@ -181,7 +181,7 @@ fn wave_cache(path: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path).ok()?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    "stageplay-wave-v3".hash(&mut hash);
+    "stageplay-wave-v4".hash(&mut hash);
     path.hash(&mut hash);
     meta.len().hash(&mut hash);
     meta.modified()
@@ -248,9 +248,9 @@ fn fast_wave(exe: &Path, path: &Path, w: &WaveData) -> Option<()> {
         .spawn()
         .ok()?;
     let mut pipe = child.stdout.take()?;
-    let mut buf = [0u8; 32768];
+    let mut buf = [0u8; 32772];
     let mut frame = 0u64;
-    let mut carry = Vec::with_capacity(4);
+    let mut carry = 0usize;
     let total = (len as u64).saturating_mul(8000) / 1000;
     loop {
         if w.cancel.load(Ordering::Relaxed) {
@@ -258,7 +258,7 @@ fn fast_wave(exe: &Path, path: &Path, w: &WaveData) -> Option<()> {
             let _ = child.wait();
             return None;
         }
-        let n = match pipe.read(&mut buf) {
+        let n = match pipe.read(&mut buf[carry..]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(_) => {
@@ -268,19 +268,20 @@ fn fast_wave(exe: &Path, path: &Path, w: &WaveData) -> Option<()> {
             }
         };
         let mut peaks = w.peaks.lock().ok()?;
-        for byte in &buf[..n] {
-            carry.push(*byte);
-            if carry.len()==4 {
-                let value = (i16::from_le_bytes([carry[0],carry[1]]) as f32 / 32768.0).abs()
-                    .max((i16::from_le_bytes([carry[2],carry[3]]) as f32 / 32768.0).abs());
-                let bin = (frame.saturating_mul(BINS as u64) / total.max(1)) as usize;
-                if bin < BINS {
-                    peaks[bin] = peaks[bin].max(value.abs());
-                }
-                frame += 1;
-                carry.clear();
+        let end = carry + n;
+        let complete = end - end % 4;
+        for pair in buf[..complete].chunks_exact(4) {
+            let value = (i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+                .abs()
+                .max((i16::from_le_bytes([pair[2], pair[3]]) as f32 / 32768.0).abs());
+            let bin = (frame.saturating_mul(BINS as u64) / total.max(1)) as usize;
+            if bin < BINS {
+                peaks[bin] = peaks[bin].max(value);
             }
+            frame += 1;
         }
+        carry = end - complete;
+        buf.copy_within(complete..end, 0);
         w.frames.store(frame, Ordering::Relaxed);
     }
     if child.wait().ok()?.success() && frame > 0 {
@@ -340,6 +341,13 @@ const ID_APPLY: i32 = 111;
 const ID_CLEAR: i32 = 112;
 const ID_PAUSE: i32 = 113;
 const WM_WAVESEEK: u32 = WM_APP + 1;
+const WM_LIVESEEK: u32 = WM_APP + 6;
+const LIVE_SEEK: i32 = 224;
+const PLAY_FADE: i32 = 225;
+const STOP_FADE: i32 = 226;
+const TRANSITION: i32 = 227;
+const LIVE_VOLUME: i32 = 228;
+const PREVIEW_VOLUME: i32 = 229;
 struct Settings {
     theme: usize,
     master: i32,
@@ -351,6 +359,7 @@ struct Settings {
     fade_in: i64,
     fade_out: i64,
     volume: i32,
+    preview_volume: i32,
     keys: [u32; 4],
 }
 impl Default for Settings {
@@ -366,6 +375,7 @@ impl Default for Settings {
             fade_in: 0,
             fade_out: 500,
             volume: 100,
+            preview_volume: 100,
             keys: [32, 67, 83, 88],
         }
     }
@@ -387,6 +397,9 @@ impl Settings {
                         "fade_in" => s.fade_in = v.parse::<i64>().unwrap_or(0).clamp(0, 30000),
                         "fade_out" => s.fade_out = v.parse::<i64>().unwrap_or(500).clamp(0, 30000),
                         "volume" => s.volume = v.parse::<i32>().unwrap_or(100).clamp(0, 100),
+                        "preview_volume" => {
+                            s.preview_volume = v.parse::<i32>().unwrap_or(100).clamp(0, 100)
+                        }
                         "keys" => {
                             let a: Vec<_> =
                                 v.split(',').filter_map(|x| x.parse::<u32>().ok()).collect();
@@ -406,8 +419,8 @@ impl Settings {
         std::fs::write(
             path,
             format!(
-                "theme={}\nmaster={}\ntext_controls={}\n{}",
-                self.theme, self.master, self.text_controls as u8, data
+                "theme={}\nmaster={}\ntext_controls={}\npreview_volume={}\n{}",
+                self.theme, self.master, self.text_controls as u8, self.preview_volume, data
             ),
         )
     }
@@ -462,6 +475,13 @@ struct State {
     meter_levels: [Option<f32>; 3],
     meter_gains: [i32; 3],
     live_gain: i32,
+    outgoing: Option<(*mut c_void, Option<Instant>, i32, i64)>,
+    outgoing_wave: Option<Arc<WaveData>>,
+    outgoing_gain: i32,
+    live_fade_in: i64,
+    fade_stop_gain: i32,
+    last_seek_pixel: i32,
+    preview_gain: Option<i32>,
 }
 fn monitor_list() -> Vec<RECT> {
     unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
@@ -543,8 +563,13 @@ impl State {
         );
         self.add("BUTTON", "+", BS_PUSHBUTTON, extra::NEW_PLAYLIST);
         self.add("StagePlayKnob", "", 0, extra::MASTER);
+        self.add("StagePlayKnob", "", 0, LIVE_VOLUME);
+        self.add("StagePlayKnob", "", 0, PREVIEW_VOLUME);
+        self.add("STATIC", "Live", 0, 230);
+        self.add("STATIC", "Preview", 0, 231);
+        self.add("StagePlaySeek", "", 0, LIVE_SEEK);
         self.add("StagePlayMeters", "", 0, 222);
-        self.add("STATIC","Estimated peaks · dBFS / gain dB",0,223);
+        self.add("STATIC", "Estimated peaks · dBFS / gain dB", 0, 223);
         self.add("STATIC", "Master", 0, 405);
         self.add("STATIC", "", 0, extra::TOAST);
         unsafe {
@@ -567,8 +592,11 @@ impl State {
         self.add("EDIT", "00:00.000", WS_BORDER | ES_AUTOHSCROLL, 209);
         self.add("BUTTON", "Preview", BS_PUSHBUTTON, ID_PREVIEW);
         self.add("BUTTON", "Stop preview", BS_PUSHBUTTON, ID_PSTOP);
-        self.add("BUTTON", "PLAY LIVE", BS_DEFPUSHBUTTON, ID_LIVE);
-        self.add("BUTTON", "Stop live", BS_PUSHBUTTON, ID_STOP);
+        self.add("BUTTON", "Play direct", BS_DEFPUSHBUTTON, ID_LIVE);
+        self.add("BUTTON", "Stop direct", BS_PUSHBUTTON, ID_STOP);
+        self.add("BUTTON", "Fade in", BS_PUSHBUTTON, PLAY_FADE);
+        self.add("BUTTON", "Fade out", BS_PUSHBUTTON, STOP_FADE);
+        self.add("BUTTON", "Crossfade", BS_PUSHBUTTON, TRANSITION);
         self.add("BUTTON", "Pause live", BS_PUSHBUTTON, ID_PAUSE);
         self.add("STATIC", "LIVE OUTPUT", 0, 210);
         self.add("STATIC", "Idle", 0, 211);
@@ -638,6 +666,8 @@ impl State {
             extra::set_knob(self.ctl(extra::FADEOUT), self.settings.fade_out as i32);
             extra::set_knob(self.ctl(extra::VOLUME), self.settings.volume);
             extra::set_knob(self.ctl(extra::MASTER), self.settings.master);
+            extra::set_knob(self.ctl(LIVE_VOLUME), self.settings.volume);
+            extra::set_knob(self.ctl(PREVIEW_VOLUME), self.settings.preview_volume);
             extra::set_knob(self.ctl(406), self.settings.master);
             text(self.ctl(321), &self.settings.master.to_string());
             text(
@@ -784,6 +814,14 @@ impl State {
                 405,
                 222,
                 223,
+                LIVE_SEEK,
+                PLAY_FADE,
+                STOP_FADE,
+                TRANSITION,
+                LIVE_VOLUME,
+                PREVIEW_VOLUME,
+                230,
+                231,
             ];
             for id in player_ids {
                 show(id, !self.settings_open);
@@ -883,29 +921,47 @@ impl State {
             self.place(213, x + right - 140, 102, 140, 22);
             self.place(205, x, 126, right, 24);
             let vh = if self.mode_video {
-                ((h - 500) / 2).clamp(65, 220)
+                ((h - 490) / 2).clamp(50, 200)
             } else {
                 0
             };
             self.place(206, x, 156, right, vh.max(1));
             show(206, self.mode_video);
             let wy = if self.mode_video { 162 + vh } else { 156 };
-            let wh = if self.mode_video { 60 } else { 130 };
+            let wh = if self.mode_video { 42 } else { 85 };
             self.place(207, x, wy, right, wh);
             let y = wy + wh + 8;
             self.place(208, x, y + 4, 68, 24);
             self.place(209, x + 72, y, 102, 28);
             self.place(ID_PREVIEW, x + 182, y, 78, 30);
             self.place(ID_PSTOP, x + 266, y, 94, 30);
-            self.place(ID_LIVE, x, y + 38, 100, 34);
-            self.place(ID_STOP, x + 106, y + 38, 84, 34);
-            self.place(ID_PAUSE, x + 196, y + 38, 92, 34);
-            self.place(210, x, y + 80, right - 100, 20);
-            self.place(211, x, y + 102, right - 100, 25);
-            self.place(405, x + right - 86, y + 34, 84, 20);
-            self.place(extra::MASTER, x + right - 86, y + 54, 84, 80);
-            self.place(223,x,y+134,right,22);
-            self.place(222, x, y + 158, right, 94);
+            let by = y + 36;
+            let bw = ((right - 20) / 5).clamp(62, 110);
+            for (i, id) in [ID_LIVE, PLAY_FADE, ID_STOP, STOP_FADE, TRANSITION]
+                .iter()
+                .enumerate()
+            {
+                self.place(*id, x + i as i32 * (bw + 4), by, bw, 30);
+            }
+            self.place(210, x, by + 35, 95, 20);
+            self.place(ID_PAUSE, x + right - 95, by + 34, 95, 25);
+            self.place(211, x, by + 57, right - 100, 21);
+            self.place(LIVE_SEEK, x, by + 80, right, 24);
+            let bottom = (by + 108).max(h - 160);
+            for (i, (label, knob)) in [
+                (405, extra::MASTER),
+                (230, LIVE_VOLUME),
+                (231, PREVIEW_VOLUME),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let kx = x + i as i32 * 60;
+                self.place(*label, kx, bottom, 60, 18);
+                self.place(*knob, kx, bottom + 18, 58, 64);
+            }
+            self.place(223, x + 184, bottom, right - 184, 20);
+            self.place(222, x + 184, bottom + 22, right - 184, 90);
         }
     }
     fn status(&self, s: &str) {
@@ -955,9 +1011,7 @@ impl State {
             return;
         }
         self.stop_preview();
-        if let Some(w) = self.wave.take() {
-            w.cancel.store(true, Ordering::Relaxed);
-        }
+        self.cancel_wave();
         self.selected = idx;
         self.cue = 0;
         text(self.ctl(209), "00:00.000");
@@ -984,6 +1038,7 @@ impl State {
     }
     fn stop_live_now(&mut self) {
         unsafe {
+            self.stop_outgoing();
             if !self.live.is_null() {
                 (self.v.libvlc_media_player_stop)(self.live);
                 (self.v.libvlc_media_player_release)(self.live);
@@ -1000,6 +1055,16 @@ impl State {
             self.live_gain = 0;
             text(self.ctl(211), "Idle");
         }
+    }
+    fn stop_outgoing(&mut self) {
+        if let Some((p, _, _, _)) = self.outgoing.take() {
+            unsafe {
+                (self.v.libvlc_media_player_stop)(p);
+                (self.v.libvlc_media_player_release)(p);
+            }
+        }
+        self.outgoing_wave = None;
+        self.outgoing_gain = 0;
     }
     fn cue_value(&self) -> Option<i64> {
         let t = parse_time(&get_text(self.ctl(209)));
@@ -1018,6 +1083,9 @@ impl State {
         }
     }
     fn play(&mut self, live: bool) {
+        self.play_mode(live, false, false);
+    }
+    fn play_mode(&mut self, live: bool, fade: bool, transition: bool) {
         let Some(i) = self.selected else {
             self.status("Select a media file first.");
             return;
@@ -1036,6 +1104,10 @@ impl State {
         let Some(cue) = self.cue_value() else { return };
         let path = self.entries[i].path.clone();
         let video = self.entries[i].video;
+        if transition && (video || (!self.live.is_null() && self.live_video)) {
+            self.status("Crossfade is available for audio tracks.");
+            return;
+        }
         unsafe {
             let p = match vlc::make_player(&self.v, self.inst, &path, Some(cue), video) {
                 Ok(p) => p,
@@ -1050,7 +1122,28 @@ impl State {
                 (self.v.libvlc_video_set_key_input)(p, 0);
             }
             if live {
-                self.stop_live_now();
+                if transition && !self.live.is_null() {
+                    self.stop_outgoing();
+                    self.outgoing = Some((
+                        self.live,
+                        None,
+                        self.live_gain,
+                        self.settings.fade_out.max(self.settings.fade_in).max(1),
+                    ));
+                    self.outgoing_wave = self.live_wave.take();
+                    self.outgoing_gain = self.live_gain;
+                    self.live = null_mut();
+                    self.fade_stop = None;
+                } else {
+                    self.stop_live_now();
+                }
+                self.live_fade_in = if transition {
+                    self.settings.fade_in.max(self.settings.fade_out)
+                } else if fade {
+                    self.settings.fade_in
+                } else {
+                    0
+                };
                 self.live_device = self.settings.live_device.clone();
                 self.set_device(p, &self.settings.live_device);
                 if self.settings.preview_device == self.live_device
@@ -1064,12 +1157,17 @@ impl State {
                 }
                 (self.v.libvlc_audio_set_volume)(
                     p,
-                    if self.settings.fade_in > 0 {
+                    if self.live_fade_in > 0 || transition && self.outgoing.is_some() {
                         0
                     } else {
                         self.settings.volume * self.settings.master / 100
                     },
                 );
+                self.live_gain = if self.live_fade_in > 0 || transition && self.outgoing.is_some() {
+                    0
+                } else {
+                    self.settings.volume * self.settings.master / 100
+                };
                 self.live = p;
                 self.live_wave = self.wave.clone();
                 self.pending_live = None;
@@ -1089,6 +1187,10 @@ impl State {
                 self.preview = p;
                 self.preview_wave = self.wave.clone();
                 self.pending_preview = None;
+                (self.v.libvlc_audio_set_volume)(
+                    p,
+                    self.settings.preview_volume * self.settings.master / 100,
+                );
             }
             if (self.v.libvlc_media_player_play)(p) != 0 {
                 if live {
@@ -1135,6 +1237,7 @@ impl State {
             self.stop_live_now();
             self.status("Live stopped.");
         } else {
+            self.fade_stop_gain = self.live_gain;
             self.fade_stop = Some(Instant::now());
         }
     }
@@ -1172,20 +1275,44 @@ impl State {
             if !self.live.is_null() {
                 let state = (self.v.libvlc_media_player_get_state)(self.live);
                 if state == 3 {
-                    text(self.ctl(ID_PAUSE), "Pause live");
+                    if get_text(self.ctl(ID_PAUSE)) != "Pause live" {
+                        text(self.ctl(ID_PAUSE), "Pause live");
+                    }
                     let elapsed = (self.v.libvlc_media_player_get_time)(self.live);
                     let length = (self.v.libvlc_media_player_get_length)(self.live);
-                    text(
-                        self.ctl(211),
-                        &format!(
-                            "{}   ·   {} / {}",
-                            self.live_name,
-                            format_time(elapsed),
-                            format_time(length)
-                        ),
+                    let now_text = format!(
+                        "{}   ·   {} / {}",
+                        self.live_name,
+                        format_time(elapsed),
+                        format_time(length)
                     );
+                    if get_text(self.ctl(211)) != now_text {
+                        text(self.ctl(211), &now_text);
+                    }
+                    let mut bounds: RECT = std::mem::zeroed();
+                    GetClientRect(self.ctl(LIVE_SEEK), &mut bounds);
+                    let pixel = if length > 0 {
+                        (elapsed.clamp(0, length) as i128 * bounds.right as i128 / length as i128)
+                            as i32
+                    } else {
+                        0
+                    };
+                    if pixel != self.last_seek_pixel {
+                        self.last_seek_pixel = pixel;
+                        InvalidateRect(self.ctl(LIVE_SEEK), null(), 0);
+                    }
                     let start = *self.live_started.get_or_insert_with(Instant::now);
-                    let volume = if let Some(stop) = self.fade_stop {
+                    if let Some((out, ref mut begun, gain, duration)) = self.outgoing {
+                        let t = *begun.get_or_insert(start);
+                        let f = 1.0 - t.elapsed().as_secs_f64() * 1000.0 / duration as f64;
+                        if f <= 0.0 {
+                            self.stop_outgoing();
+                        } else {
+                            self.outgoing_gain = (gain as f64 * f) as i32;
+                            (self.v.libvlc_audio_set_volume)(out, self.outgoing_gain);
+                        }
+                    }
+                    let gain = if let Some(stop) = self.fade_stop {
                         let f = 1.0
                             - stop.elapsed().as_secs_f64() * 1000.0
                                 / self.settings.fade_out.max(1) as f64;
@@ -1194,21 +1321,20 @@ impl State {
                             self.status("Live stopped.");
                             0
                         } else {
-                            (self.settings.volume as f64 * f) as i32
+                            (self.fade_stop_gain as f64 * f) as i32
                         }
-                    } else if self.settings.fade_in > 0 {
-                        (self.settings.volume as f64
-                            * (start.elapsed().as_millis() as f64 / self.settings.fade_in as f64)
+                    } else if self.live_fade_in > 0 {
+                        (self.settings.volume as f64 * self.settings.master as f64 / 100.0
+                            * (start.elapsed().as_millis() as f64 / self.live_fade_in as f64)
                                 .min(1.0)) as i32
                     } else {
-                        self.settings.volume
+                        self.settings.volume * self.settings.master / 100
                     };
                     if !self.live.is_null() {
-                        self.live_gain = volume * self.settings.master / 100;
-                        (self.v.libvlc_audio_set_volume)(
-                            self.live,
-                            volume * self.settings.master / 100,
-                        );
+                        if self.live_gain != gain {
+                            self.live_gain = gain;
+                            (self.v.libvlc_audio_set_volume)(self.live, gain);
+                        }
                     }
                 } else if state == 4 {
                     text(self.ctl(ID_PAUSE), "Resume live");
@@ -1223,7 +1349,11 @@ impl State {
                 }
             }
             if !self.preview.is_null() {
-                (self.v.libvlc_audio_set_volume)(self.preview, self.settings.master);
+                let gain = self.settings.preview_volume * self.settings.master / 100;
+                if self.preview_gain != Some(gain) {
+                    (self.v.libvlc_audio_set_volume)(self.preview, gain);
+                    self.preview_gain = Some(gain);
+                }
                 let state = (self.v.libvlc_media_player_get_state)(self.preview);
                 if state == 6 || state == 7 {
                     self.stop_preview();
@@ -1238,9 +1368,12 @@ impl State {
                 if p.is_null() {
                     return None;
                 }
+                if (self.v.libvlc_media_player_get_state)(p) != 3 {
+                    return None;
+                }
                 let w = wave.as_ref()?;
                 let len = w.length.load(Ordering::Relaxed);
-                if len <= 0 || w.frames.load(Ordering::Relaxed) == 0 {
+                if len <= 0 {
                     return None;
                 }
                 let t = (self.v.libvlc_media_player_get_time)(p).clamp(0, len - 1);
@@ -1248,15 +1381,28 @@ impl State {
                 let value = *w.peaks.lock().ok()?.get(bin)?;
                 Some(value)
             };
-            let live = peak(&self.live_wave, self.live).map(|v| v * self.live_gain as f32 / 100.0);
-            let preview = peak(&self.preview_wave, self.preview)
-                .map(|v| v * self.settings.master as f32 / 100.0);
+            let current =
+                peak(&self.live_wave, self.live).map(|v| v * self.live_gain as f32 / 100.0);
+            let outgoing = self.outgoing.as_ref().and_then(|(p, _, _, _)| {
+                peak(&self.outgoing_wave, *p).map(|v| v * self.outgoing_gain as f32 / 100.0)
+            });
+            let live = match (current, outgoing) {
+                (Some(a), Some(b)) => Some((a + b).min(1.0)),
+                (a, b) => a.or(b),
+            };
+            let preview = peak(&self.preview_wave, self.preview).map(|v| {
+                v * (self.settings.preview_volume * self.settings.master / 100) as f32 / 100.0
+            });
             let master = match (live, preview) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
             let levels = [live, preview, master];
-            let gains = [self.live_gain, self.settings.master, self.settings.master];
+            let gains = [
+                self.live_gain,
+                self.settings.preview_volume * self.settings.master / 100,
+                self.settings.master,
+            ];
             if levels != self.meter_levels || gains != self.meter_gains {
                 self.meter_levels = levels;
                 self.meter_gains = gains;
@@ -1302,9 +1448,7 @@ impl State {
                     self.mode_video = video;
                     self.selected = None;
                     self.stop_preview();
-                    if let Some(w) = self.wave.take() {
-                        w.cancel.store(true, Ordering::Relaxed);
-                    }
+                    self.cancel_wave();
                     text(self.ctl(205), "Select a file to prepare it.");
                     self.refresh_list();
                     self.layout();
@@ -1322,7 +1466,13 @@ impl State {
                 self.stop_preview();
                 self.status("Preview stopped.");
             }
-            ID_STOP => self.stop_live(),
+            ID_STOP => {
+                self.stop_live_now();
+                self.status("Live stopped.");
+            }
+            PLAY_FADE => self.play_mode(true, true, false),
+            STOP_FADE => self.stop_live(),
+            TRANSITION => self.play_mode(true, true, true),
             ID_PAUSE => {
                 if !self.live.is_null() && self.fade_stop.is_none() {
                     unsafe {
@@ -1493,6 +1643,7 @@ impl State {
             self.settings.theme = theme_index as usize;
             self.apply_theme();
             extra::set_knob(self.ctl(extra::MASTER), master);
+            extra::set_knob(self.ctl(LIVE_VOLUME), vol);
             self.settings.keys.copy_from_slice(&keys);
             if move_controller {
                 if let Some(r) = self.monitors.get(c as usize) {
@@ -1620,6 +1771,70 @@ fn file_dialog(hwnd: HWND, save: bool, multi: bool, label: &str) -> Vec<PathBuf>
         } else {
             vec![]
         }
+    }
+}
+unsafe extern "system" fn seek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let position = |lp: LPARAM| -> i32 {
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut r);
+        let x = (lp as u32 & 0xffff) as i16 as i32;
+        (x.clamp(0, r.right.max(1)) as i64 * 100000 / r.right.max(1) as i64) as i32
+    };
+    match msg {
+        WM_LBUTTONDOWN => {
+            SetCapture(h);
+            SetWindowLongPtrW(h, GWLP_USERDATA, position(lp) as isize + 1);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE if GetCapture() == h => {
+            SetWindowLongPtrW(h, GWLP_USERDATA, position(lp) as isize + 1);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_LBUTTONUP if GetCapture() == h => {
+            let pos = position(lp);
+            ReleaseCapture();
+            SendMessageW(GetParent(h), WM_LIVESEEK, pos as usize, 0);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut r);
+            let bg = CreateSolidBrush(theme().panel);
+            FillRect(dc, &r, bg);
+            DeleteObject(bg);
+            let state = GetWindowLongPtrW(GetParent(h), GWLP_USERDATA) as *const State;
+            let mut fraction = 0.0;
+            if GetCapture() == h {
+                fraction = (GetWindowLongPtrW(h, GWLP_USERDATA) - 1).max(0) as f64 / 100000.0;
+            } else if !state.is_null() && !(*state).live.is_null() {
+                let s = &*state;
+                let len = (s.v.libvlc_media_player_get_length)(s.live);
+                if len > 0 {
+                    fraction = ((s.v.libvlc_media_player_get_time)(s.live) as f64 / len as f64)
+                        .clamp(0.0, 1.0);
+                }
+            }
+            let fill = RECT {
+                right: (r.right as f64 * fraction) as i32,
+                ..r
+            };
+            let brush = CreateSolidBrush(theme().accent);
+            FillRect(dc, &fill, brush);
+            DeleteObject(brush);
+            EndPaint(h, &ps);
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
 unsafe extern "system" fn wave_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1822,6 +2037,12 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let value = lp as i32;
                 match id {
                     extra::MASTER => s.master_volume(value),
+                    LIVE_VOLUME => {
+                        s.settings.volume = value;
+                        extra::set_knob(s.ctl(extra::VOLUME), value);
+                        text(s.ctl(313), &value.to_string());
+                    }
+                    PREVIEW_VOLUME => s.settings.preview_volume = value,
                     extra::FADEIN => text(s.ctl(309), &value.to_string()),
                     extra::FADEOUT => text(s.ctl(311), &value.to_string()),
                     extra::VOLUME => text(s.ctl(313), &value.to_string()),
@@ -1904,6 +2125,19 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 }
                 return 0;
             }
+            WM_LIVESEEK => {
+                if !s.live.is_null() {
+                    let length = (s.v.libvlc_media_player_get_length)(s.live);
+                    if length > 0 {
+                        (s.v.libvlc_media_player_set_time)(
+                            s.live,
+                            length * (wp.min(100000) as i64) / 100000,
+                        );
+                        InvalidateRect(s.ctl(LIVE_SEEK), null(), 0);
+                    }
+                }
+                return 0;
+            }
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp as *mut MINMAXINFO);
                 m.ptMinTrackSize.x = 820;
@@ -1975,6 +2209,7 @@ pub fn run() -> Result<(), String> {
         let panel = CreateSolidBrush(theme().panel);
         register("StagePlayMain", Some(main_proc), bg)?;
         register("StagePlayWave", Some(wave_proc), bg)?;
+        register("StagePlaySeek", Some(seek_proc), bg)?;
         register("StagePlayKnob", Some(extra::knob_proc), bg)?;
         register("StagePlayMeters", Some(extra::meter_proc), bg)?;
         register("StagePlayLogo", Some(extra::logo_proc), bg)?;
@@ -2102,6 +2337,13 @@ pub fn run() -> Result<(), String> {
             meter_levels: [None; 3],
             meter_gains: [0; 3],
             live_gain: 0,
+            outgoing: None,
+            outgoing_wave: None,
+            outgoing_gain: 0,
+            live_fade_in: 0,
+            fade_stop_gain: 0,
+            last_seek_pixel: -1,
+            preview_gain: None,
             playlists: vec![extra::ALL.into()],
             current_playlist: extra::ALL.into(),
             library_path: cfg.join("library.txt"),
@@ -2113,7 +2355,7 @@ pub fn run() -> Result<(), String> {
         s.layout();
         SendMessageW(s.ctl(201), WM_SETFONT, title_font as usize, 1);
         SetWindowLongPtrW(h, GWLP_USERDATA, &mut *s as *mut State as isize);
-        SetTimer(h, 1, 100, None);
+        SetTimer(h, 1, 50, None);
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
         extra::show_intro(h);

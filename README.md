@@ -12,10 +12,12 @@ Choose **StagePlay-by-Raj-Tandel-Setup.exe** from the latest release for the Win
 
 - Switch between Audio and Video, add files or import folders recursively.
 - Create playlists with **+**. Right-click queue entries to organize, rename, remove, or permanently delete files. Disk deletion requires confirmation.
-- Click a waveform or enter a timestamp to cue playback. Preview and live use independent players and can use separate audio devices.
+- Click a waveform or enter a timestamp to cue playback. Drag the live progress bar and release to seek during audio or video playback. Preview and live use independent players and can use separate audio devices.
+- **Play direct** starts immediately. **Fade in** starts the selected file using the configured fade-in time. **Stop direct** stops immediately, and **Fade out** uses the configured fade-out time. **Crossfade** transitions to the selected audio track using the longer of the two fade times. Video crossfades are unavailable.
+- Master, live and preview volume have independent knobs. Master scales both outputs. Drag a knob vertically or use the mouse wheel.
 - Drag knobs vertically or use the mouse wheel. The settings tab provides themes, fade times, volume, device routing, display selection, presets, and optional numeric controls.
 - Left and right seek five seconds. Up and down adjust master volume by 5%. Space starts live, C previews, S stops live and X stops all by default.
-- The meters show estimated peak dBFS from the decoded waveform and applied gain in dB. Master shows the higher estimated peak of the two outputs. These values do not measure the physical audio endpoint.
+- Segmented meters show estimated peak dBFS from the decoded waveform and applied volume. Green spans −60 to −18 dBFS, yellow −18 to −6 dBFS, and red −6 to 0 dBFS. Master shows the higher estimated peak of the two outputs. Crossfade peaks use a conservative sum. These values do not measure the physical audio endpoint.
 - **About** shows the installed version. **GitHub** opens the repository. **Check updates** checks the latest published release. When a newer installer exists, select **Install update** to download and launch it. The installer can also check at Windows startup and prompts before installing.
 
 Waveforms are scanned with FFmpeg in the background and cached under Local AppData. VLC is the fallback decoder. Test physical audio routing, latency and display placement before a performance.

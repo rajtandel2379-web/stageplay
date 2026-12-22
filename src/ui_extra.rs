@@ -559,7 +559,13 @@ impl State {
     }
     pub fn cancel_wave(&mut self) {
         if let Some(w) = self.wave.take() {
-            w.cancel.store(true, Ordering::Relaxed);
+            if !self
+                .live_wave
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, &w))
+            {
+                w.cancel.store(true, Ordering::Relaxed);
+            }
         }
     }
     pub fn change_playlist(&mut self) {
@@ -1098,18 +1104,19 @@ pub unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) 
                 "−∞".into()
             }
         };
-        for (i, name) in ["Live", "Preview", "Master (max)"].iter().enumerate() {
+        let green = CreateSolidBrush(0x0069c88a);
+        let yellow = CreateSolidBrush(0x0048c8f5);
+        let red = CreateSolidBrush(0x00595be8);
+        let off = CreateSolidBrush(theme().panel);
+        for (i, name) in ["Live", "Preview", "Master"].iter().enumerate() {
             let y = i as i32 * 30;
             let peak = s.meter_levels[i];
-            let value = peak
-                .map(|v| format!("{} dBFS", db(v)))
-                .unwrap_or_else(|| "— dBFS".into());
-            let gain = db(s.meter_gains[i] as f32 / 100.0);
-            let label = format!("{name}   {value}   ({gain} dB)");
+            let value = peak.map(db).unwrap_or_else(|| "—".into());
+            let label = format!("{name}  {value}");
             let mut rect = RECT {
                 left: 0,
                 top: y,
-                right: 260.min(r.right),
+                right: 122.min(r.right),
                 bottom: y + 26,
             };
             DrawTextW(
@@ -1119,28 +1126,38 @@ pub unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) 
                 &mut rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
-            let left = 265.min(r.right);
-            let bar = RECT {
-                left,
-                top: y + 8,
-                right: r.right - 2,
-                bottom: y + 19,
-            };
-            if bar.right > bar.left {
-                let b = CreateSolidBrush(theme().panel);
-                FillRect(dc, &bar, b);
-                DeleteObject(b);
-                if let Some(v) = peak {
-                    let fraction = ((20.0 * v.max(0.000001).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
-                    let fill = RECT {
-                        right: bar.left + ((bar.right - bar.left) as f32 * fraction) as i32,
-                        ..bar
-                    };
-                    let b = CreateSolidBrush(theme().accent);
-                    FillRect(dc, &fill, b);
-                    DeleteObject(b);
+            let left = 125.min(r.right);
+            let width = (r.right - left - 2).max(0);
+            let dbfs = peak
+                .map(|v| if v > 0.0 { 20.0 * v.log10() } else { -120.0 })
+                .unwrap_or(-120.0);
+            for segment in 0..30 {
+                let x = left + width * segment / 30;
+                let end = left + width * (segment + 1) / 30;
+                if end - x < 2 {
+                    continue;
                 }
+                let upper = -60.0 + (segment + 1) as f32 * 2.0;
+                let brush = if dbfs < upper - 2.0 {
+                    off
+                } else if upper > -6.0 {
+                    red
+                } else if upper > -18.0 {
+                    yellow
+                } else {
+                    green
+                };
+                let rect = RECT {
+                    left: x,
+                    right: end - 1,
+                    top: y + 7,
+                    bottom: y + 20,
+                };
+                FillRect(dc, &rect, brush);
             }
+        }
+        for brush in [green, yellow, red, off] {
+            DeleteObject(brush);
         }
     }
     EndPaint(h, &ps);
